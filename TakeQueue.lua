@@ -16,7 +16,6 @@ local GetContainerNumSlots = (C_Container and C_Container.GetContainerNumSlots) 
 local GetContainerItemID = (C_Container and C_Container.GetContainerItemID) or GetContainerItemID
 local NUM_BAG_SLOTS = NUM_BAG_SLOTS or 4
 
-local ibAttachIndex, cleanPass, cashOnly, markOnly
 
 --[[----------------------------------------------------------------------------
 Bag space
@@ -74,48 +73,305 @@ local function effectiveFreeSlots()
     return free
 end
 
--- markedSlots is resolved from markTable before taking, so the take loop
--- doesn't need to reconstruct bmid keys (which drift due to daysLeft changing).
-local markedSlots = {}
+--[[----------------------------------------------------------------------------
+Take queue
 
-local function takeAll(cash, mark)
-    -- Ace3 timers only allow one arg so support that hack
-    if type(cash) == "table" then
-        -- continuation pass scheduled by TakeNextItemFromMailbox
-        mark = cash.markOnly
-        cash = cash.cashOnly
+A run is a queue of actions, executed one mail command at a time, highest mail
+index first: emptied mails get auto-deleted and that only shifts mails that
+were already handled. Each action stores the (index, attachment) it was made
+for plus a signature; it is resolved again right before it runs and skipped if
+the target is gone. The mail found is always re-checked (COD, Sale Pending)
+before anything is taken, since a signature can match a different copy.
+
+Run modes:
+  "all"/"cash": the inbox is scanned into a queue; after the queue is drained
+                it is scanned again while the last round made progress (picks
+                up mail delivered by the server mid-run), up to MAX_ROUNDS.
+  "list":       explicit actions (selected items, Take N); one round.
+
+S.takeAllInProgress is the run flag. Clearing it from anywhere cancels the
+run at the next step. It also tells the external-action hooks in Core that
+these mail commands are our own.
+------------------------------------------------------------------------------]]
+local MAX_ROUNDS = 10
+
+local queue = {}
+local qpos = 1
+local runMode, round, roundProgress
+local prevSubject = ''
+
+local function _isSalePending(subject)
+    return subject and string.find(subject, "Sale Pending") ~= nil
+end
+
+local function _isPostmaster(sender)
+    return sender == "The Postmaster" or sender == "Thaumaturge Vashreen"
+end
+
+local function _newAction(op, index, attachment, sig)
+    local a = { op = op, index = index, attachment = attachment }
+    if sig then
+        a.sig = sig
+    elseif op == "item" or op == "money" then
+        a.sig = ns.itemSignature(index, attachment)
     else
-        -- fresh run started by the user: re-check bag space from scratch
-        S.invFull = false
-        stoppedForReserve = nil
-        expectedFree = nil
+        a.sig = ns.mailSignature(index)
     end
+    return a
+end
 
-    cashOnly = cash
-    markOnly = mark
+local function _byMailOrder(a, b)
+    if a.index ~= b.index then return a.index > b.index end
+    return (a.attachment or 0) < (b.attachment or 0)
+end
 
-    -- Resolve marked items to (index, attachment) pairs using the current
-    -- cache BEFORE rebuilding, so we don't depend on bmid key stability.
-    wipe(markedSlots)
-    if mark then
-        for _, entry in ipairs(inboxCache) do
-            if markTable[entry.bmid] then
-                markedSlots[entry.index * 1000 + (entry.attachment or 0)] = true
+local function _queueMoney(i, check)
+    local _, itemName = GetInboxInvoiceInfo(i)
+    local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
+    if not check or _matchesFilter(title) then
+        queue[#queue + 1] = _newAction("money", i, 0)
+    end
+end
+
+-- Scan the inbox into the queue for a take all / take cash run.
+local function scanInbox(cash)
+    wipe(queue)
+    qpos = 1
+    -- bags full and partial stacks not wanted: only money is left to take
+    cash = cash or (S.invFull and not mod.db.char.takeStackable)
+    local filtered = S.filterText and S.filterText ~= ""
+    for i = GetInboxNumItems(), 1, -1 do
+        local _, _, sender, subject, money, cod, _, hasItem = GetInboxHeaderInfo(i)
+        if subject then prevSubject = subject else subject = prevSubject end
+        if _isPostmaster(sender) and money == 0 and not hasItem then
+            local a = _newAction("delete", i)
+            a.emptyOnly = true
+            queue[#queue + 1] = a
+        elseif not _isSalePending(subject) then
+            if hasItem and not cash and not filtered and cod == 0 then
+                -- whole mail at once; split up at run time if it doesn't fit
+                queue[#queue + 1] = _newAction("loot", i)
+            else
+                if money > 0 then
+                    _queueMoney(i, true)
+                end
+                if hasItem and not cash and cod == 0 then
+                    for j = 1, ATTACHMENTS_MAX_RECEIVE do
+                        local name = GetInboxItem(i, j)
+                        if name and _matchesFilter(name) then
+                            queue[#queue + 1] = _newAction("item", i, j)
+                        end
+                    end
+                end
             end
         end
     end
+    -- already in mail order; sorted anyway so the invariant doesn't depend on the loop
+    table.sort(queue, _byMailOrder)
+end
 
-    S.ibIndex = GetInboxNumItems()
-    ibAttachIndex = 0
+-- Replace a whole-mail loot that doesn't fit with per-attachment actions,
+-- inserted where the loot action was.
+local function _expandLoot(i)
+    local actions = {}
+    local money = select(5, GetInboxHeaderInfo(i))
+    if money > 0 then
+        actions[#actions + 1] = _newAction("money", i, 0)
+    end
+    for j = 1, ATTACHMENTS_MAX_RECEIVE do
+        if GetInboxItem(i, j) then
+            actions[#actions + 1] = _newAction("item", i, j)
+        end
+    end
+    for k = #actions, 1, -1 do
+        table.insert(queue, qpos, actions[k])
+    end
+end
+
+-- Run one action. Returns true if a mail command was sent (wait before the next).
+local function _execute(a)
+    local op = a.op
+    local reserve = mod.db.char.reserveSlots or 0
+
+    if op == "item" then
+        if runMode == "cash" or (S.invFull and not mod.db.char.takeStackable) then return false end
+        local i, j = ns.resolve(a.index, a.attachment, a.sig)
+        if not i then return false end
+        local _, _, _, subject, _, cod = GetInboxHeaderInfo(i)
+        if _isSalePending(subject) or cod > 0 then return false end
+        local itemName, itemID, _, itemCount = GetInboxItem(i, j)
+        if not itemName then return false end
+        -- Treat the bags as full once only the reserved slots are left
+        local free = effectiveFreeSlots()
+        if not S.invFull and free <= reserve then
+            S.invFull = true
+            stoppedForReserve = reserve > 0
+        end
+        if not S.invFull then
+            roundProgress = true -- with full bags another round won't help
+        end
+        if not S.invFull or -- inventory not full
+                (mod.db.char.takeStackable and -- or keep taking items that merge into an existing stack
+                        stackFitsInBags(itemID, itemCount)) then
+            TakeInboxItem(i, j)
+            if not S.invFull then
+                -- may merge into an existing stack, but assume it needs a slot
+                expectedFree = free - 1
+            end
+            return true
+        end
+        return false
+
+    elseif op == "money" then
+        local i = ns.resolve(a.index, 0, a.sig)
+        if not i then return false end
+        local _, _, _, subject, money = GetInboxHeaderInfo(i)
+        if _isSalePending(subject) or not (money > 0) then return false end
+        TakeInboxMoney(i)
+        roundProgress = true
+        return true
+
+    elseif op == "loot" then
+        local i = ns.resolve(a.index, nil, a.sig, true)
+        if not i then return false end
+        local _, _, _, subject, money, cod, _, hasItem = GetInboxHeaderInfo(i)
+        if _isSalePending(subject) or cod > 0 then return false end
+        if not hasItem then
+            if money > 0 then
+                TakeInboxMoney(i)
+                roundProgress = true
+                return true
+            end
+            return false
+        end
+        -- loot the whole mail only if every attachment fits while still
+        -- leaving the reserved bag slots free
+        local numAttachments = 0
+        for j = 1, ATTACHMENTS_MAX_RECEIVE do
+            if GetInboxItem(i, j) then numAttachments = numAttachments + 1 end
+        end
+        local freeAfterLoot = effectiveFreeSlots() - numAttachments
+        if S.invFull or freeAfterLoot < reserve then
+            _expandLoot(i)
+            return false
+        end
+        AutoLootMailItem(i)
+        expectedFree = freeAfterLoot
+        if money > 0 then
+            TakeInboxMoney(i)
+        end
+        roundProgress = true
+        return true
+
+    elseif op == "delete" or op == "return" then
+        local i = ns.resolve(a.index, nil, a.sig, true, a.emptyOnly)
+        if not i then return false end
+        local _, _, sender, _, money, cod, _, hasItem, _, wasReturned, _, canReply = GetInboxHeaderInfo(i)
+        if op == "delete" then
+            if a.emptyOnly then
+                if money > 0 or hasItem then return false end
+            elseif not wasReturned then
+                return false -- only returned mail can be deleted (its items are lost)
+            end
+            DeleteInboxItem(i)
+        else
+            if wasReturned or not canReply then return false end
+            ReturnInboxItem(i)
+        end
+        return true
+    end
+    return false
+end
+
+local function _start(mode)
+    runMode = mode
+    round = 1
+    roundProgress = false
+    qpos = 1
     S.takeAllInProgress = true
-    inboxCacheBuild()
     mod:TakeNextItemFromMailbox()
 end
 
-ns.takeAll = takeAll
+local function _resetRun()
+    mod:SmartCancelTimer('BMI_takeAll')
+    S.invFull = false
+    stoppedForReserve = nil
+    expectedFree = nil
+end
 
--- Take next inbox item or money skip past CoD items and letters.
-local prevSubject = ''
+local function _nextRound()
+    if mod.timers then mod.timers['BMI_takeAll'] = nil end
+    if not S.takeAllInProgress then return end
+    round = round + 1
+    roundProgress = false
+    inboxCacheBuild()
+    scanInbox(runMode == "cash")
+    mod:TakeNextItemFromMailbox()
+end
+
+local function _finish()
+    wipe(queue)
+    qpos = 1
+    S.takeAllInProgress = false
+    S.invFull = false
+    if stoppedForReserve then
+        stoppedForReserve = nil
+        mod:Print(fmt(L["Stopped taking items to keep %d bag slot(s) free."], mod.db.char.reserveSlots))
+    end
+    return mod:RefreshInboxGUI()
+end
+
+-- Run explicit actions. entries are inbox cache entries (money or item).
+local function takeEntries(entries)
+    _resetRun()
+    wipe(queue)
+    for _, e in ipairs(entries) do
+        if e.money then
+            queue[#queue + 1] = _newAction("money", e.index, 0, e.sig)
+        elseif e.attachment then
+            queue[#queue + 1] = _newAction("item", e.index, e.attachment, e.sig)
+        end
+    end
+    table.sort(queue, _byMailOrder)
+    _start("list")
+end
+
+-- Legacy entry point: take everything (filtered), only cash, or the selection.
+local function takeAll(cash, mark)
+    if mark then
+        -- resolve the selection from the current cache (bmid keys drift with daysLeft)
+        local entries = {}
+        for _, entry in ipairs(inboxCache) do
+            if markTable[entry.bmid] then
+                entries[#entries + 1] = entry
+            end
+        end
+        return takeEntries(entries)
+    end
+    _resetRun()
+    inboxCacheBuild()
+    scanInbox(cash)
+    _start(cash and "cash" or "all")
+end
+
+-- Queue whole-mail actions ("return" / "delete") for the given cache entries.
+local function mailAction(op, entries)
+    _resetRun()
+    wipe(queue)
+    local seen = {}
+    for _, e in ipairs(entries) do
+        if not seen[e.index] then
+            seen[e.index] = true
+            queue[#queue + 1] = _newAction(op, e.index, nil, e.mailSig)
+        end
+    end
+    table.sort(queue, _byMailOrder)
+    _start("list")
+end
+
+ns.takeAll = takeAll
+ns.takeEntries = takeEntries
+ns.mailAction = mailAction
 
 local POLL_INTERVAL = 0.05    -- 50ms between polls
 local FALLBACK_DELAY = 0.15  -- fixed delay when C_Mail.IsCommandPending unavailable
@@ -144,135 +400,31 @@ function mod:ScheduleNextMailAction()
     end
 end
 
+
 function mod:TakeNextItemFromMailbox()
     ns.updateSpinner()
     if not S.takeAllInProgress then
+        wipe(queue)
+        qpos = 1
         return
     end
 
-    local numMails = GetInboxNumItems()
-    cashOnly = cashOnly or (S.invFull and not mod.db.char.takeStackable)
-
-    if S.ibIndex <= 0 then
-        if cleanPass or numMails <= 0 then
-            S.takeAllInProgress = false
-            S.invFull = false
-            if stoppedForReserve then
-                stoppedForReserve = nil
-                self:Print(fmt(L["Stopped taking items to keep %d bag slot(s) free."], mod.db.char.reserveSlots))
-            end
-            return self:RefreshInboxGUI()
-        else
-            S.ibIndex = numMails
-            ibAttachIndex = 0
-            cleanPass = true
-            return self:SmartScheduleTimer('BMI_takeAll', true, takeAll, .1, { cashOnly = cashOnly, markOnly = markOnly })
+    while qpos <= #queue do
+        local a = queue[qpos]
+        qpos = qpos + 1
+        if _execute(a) then
+            -- Since we did something, we'll add a delay to prevent erroring out
+            self:SmartScheduleTimer('BMI_RefreshInboxGUI', false, "RefreshInboxGUI", 2.0)
+            self:ScheduleNextMailAction()
+            S.fetchCount = S.fetchCount + 1
+            return
         end
     end
 
-    local curIndex, curAttachIndex = S.ibIndex, ibAttachIndex
-    local sender, subject, money, cod, daysLeft, item, _, _, text, _, isGM = select(3, GetInboxHeaderInfo(curIndex))
-
-    if subject then
-        prevSubject = subject
-    else
-        subject = prevSubject
+    -- Queue drained. Scan again while rounds make progress, which also picks
+    -- up mail the server delivered during the run.
+    if runMode ~= "list" and roundProgress and round < MAX_ROUNDS then
+        return self:SmartScheduleTimer('BMI_takeAll', true, _nextRound, .1)
     end
-
-    if curAttachIndex == ATTACHMENTS_MAX_RECEIVE then
-        S.ibIndex = S.ibIndex - 1
-        ibAttachIndex = 0
-    else
-        ibAttachIndex = ibAttachIndex + 1
-    end
-
-    -- Fast path: loot entire mail at once when no filtering is needed and
-    -- every attachment fits while still leaving the reserved bag slots free.
-    local reserve = mod.db.char.reserveSlots or 0
-    local fitsWholeMail, freeAfterLoot = true, nil
-    if curAttachIndex == 0 and item then
-        local numAttachments = 0
-        for j = 1, ATTACHMENTS_MAX_RECEIVE do
-            if GetInboxItem(curIndex, j) then numAttachments = numAttachments + 1 end
-        end
-        freeAfterLoot = effectiveFreeSlots() - numAttachments
-        fitsWholeMail = freeAfterLoot >= reserve
-    end
-    if curAttachIndex == 0 and not cashOnly and not markOnly
-            and (not S.filterText or S.filterText == "")
-            and cod == 0 and not S.invFull and fitsWholeMail
-            and (money > 0 or item)
-            and not string.find(subject, "Sale Pending") then
-        if item then
-            AutoLootMailItem(curIndex)
-            expectedFree = freeAfterLoot
-        end
-        if money > 0 then
-            TakeInboxMoney(curIndex)
-        end
-        S.ibIndex = curIndex - 1
-        ibAttachIndex = 0
-        cleanPass = false
-        self:SmartScheduleTimer('BMI_RefreshInboxGUI', false, "RefreshInboxGUI", 2.0)
-        self:ScheduleNextMailAction()
-        S.fetchCount = S.fetchCount + 1
-        return
-    end
-
-    local itemName, itemID, _, itemCount = GetInboxItem(curIndex, curAttachIndex)
-    local slotKey = curIndex * 1000 + curAttachIndex
-
-    if (sender == "The Postmaster" or sender == "Thaumaturge Vashreen") and not itemName and money == 0 and not item then
-        DeleteInboxItem(curIndex)
-        self:ScheduleNextMailAction()
-        return
-    end
-
-    if curAttachIndex > 0 and not itemName or markOnly and not markedSlots[slotKey] or itemName and not _matchesFilter(itemName)
-    then
-        return self:TakeNextItemFromMailbox()
-    end
-    local actionTaken
-    if not string.find(subject, "Sale Pending") then
-        if curAttachIndex == 0 and money > 0 then
-            local _, itemName = GetInboxInvoiceInfo(curIndex)
-            local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
-            if _matchesFilter(title) then
-                cleanPass = false
-                actionTaken = true
-                TakeInboxMoney(curIndex)
-            end
-        elseif not cashOnly and cod == 0 then
-            -- Treat the bags as full once only the reserved slots are left
-            local free = effectiveFreeSlots()
-            if not S.invFull and free <= reserve then
-                S.invFull = true
-                stoppedForReserve = reserve > 0
-            end
-            cleanPass = S.invFull -- this ensures we'll die properly after a full mailbox iteration
-            local inboxitem = GetInboxItemLink(curIndex,curAttachIndex)
-            if inboxitem and
-                    (not S.invFull or -- inventory not full
-                            (mod.db.char.takeStackable and -- or keep taking items that merge into an existing stack
-                                    stackFitsInBags(itemID, itemCount))) then
-                TakeInboxItem(curIndex, curAttachIndex)
-                if not S.invFull then
-                    -- may merge into an existing stack, but assume it needs a slot
-                    expectedFree = free - 1
-                end
-                markedSlots[slotKey] = nil
-                actionTaken = true
-            end
-        end
-    end
-
-    if actionTaken then
-        -- Since we did something, we'll add a delay to prevent erroring out
-        self:SmartScheduleTimer('BMI_RefreshInboxGUI', false, "RefreshInboxGUI", 2.0)
-        self:ScheduleNextMailAction()
-        S.fetchCount = S.fetchCount + 1
-    else
-        -- We didn't take any items so let's move on
-        self:TakeNextItemFromMailbox()
-    end
+    return _finish()
 end
