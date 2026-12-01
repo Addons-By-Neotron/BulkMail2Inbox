@@ -5,6 +5,7 @@ local S = ns.state
 local inboxCache = ns.inboxCache
 
 local issecretvalue = issecretvalue or function() return false end
+local GetItemInfoInstant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
 local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 
 local sortFields = { 'itemLink', 'qty', 'returnable', 'sender', 'daysLeft', 'index' }
@@ -88,12 +89,67 @@ local function _matchesFilter(text)
     return text:lower():find(S.filterText, 1, true) ~= nil
 end
 
+--[[----------------------------------------------------------------------------
+Signatures
+
+Mail indices shift when mails are emptied/deleted, so queued actions store the
+(index, attachment) they were made for plus a signature to check (or find) the
+target again. daysLeft is left out on purpose: it drifts while the mailbox is
+open. Identical mails (BulkMail2 sends many) share a signature, which is fine
+for item takes but means whole-mail actions must refuse when ambiguous.
+------------------------------------------------------------------------------]]
+local function _sigValue(v)
+    if v == nil then return "" end
+    if issecretvalue(v) then return "?" end
+    return tostring(v)
+end
+
+local _attachParts = {}
+-- Signature of a whole mail: header fields plus every attachment (link x count).
+local function mailSignature(index)
+    local _, _, sender, subject, money, cod = GetInboxHeaderInfo(index)
+    wipe(_attachParts)
+    for j = 1, ATTACHMENTS_MAX_RECEIVE do
+        local name, _, _, count = GetInboxItem(index, j)
+        if name then
+            _attachParts[#_attachParts + 1] = (GetInboxItemLink(index, j) or name) .. "x" .. _sigValue(count)
+        else
+            _attachParts[#_attachParts + 1] = ""
+        end
+    end
+    return table.concat({ _sigValue(sender), _sigValue(subject), _sigValue(money), _sigValue(cod), table.concat(_attachParts, ",") }, "|")
+end
+
+-- Signature of a single attachment (attachment 0 = the mail's money).
+local function itemSignature(index, attachment)
+    local _, _, sender, subject, money = GetInboxHeaderInfo(index)
+    if not attachment or attachment == 0 then
+        return table.concat({ _sigValue(sender), _sigValue(subject), "money", _sigValue(money) }, "|")
+    end
+    local name, _, _, count = GetInboxItem(index, attachment)
+    if not name then return nil end
+    return table.concat({ _sigValue(sender), _sigValue(subject), GetInboxItemLink(index, attachment) or name, _sigValue(count) }, "|")
+end
+
+local function _maxStack(itemID)
+    if not itemID then return nil end
+    return (select(8, GetItemInfo(itemID)))
+end
+
+local function _classID(itemID)
+    if not itemID or not GetItemInfoInstant then return nil end
+    return (select(6, GetItemInfoInstant(itemID)))
+end
+
 local function inboxCacheBuild()
     local start = GetTime()
     for k in ipairs(inboxCache) do inboxCache[k] = del(inboxCache[k]) end
     S.inboxCash, S.numInboxItems = 0, 0
+    local shown, total = GetInboxNumItems()
+    S.numMailsShown, S.numMailsTotal = shown or 0, total or shown or 0
     for i = 1, GetInboxNumItems() do
         local _, _, sender, subject, money, cod, daysLeft, numItems, _, wasReturned, _, canReply, isGM = GetInboxHeaderInfo(i)
+        local mailSig = mailSignature(i)
         if money > 0 then
             local _, itemName = GetInboxInvoiceInfo(i)
             local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
@@ -101,7 +157,9 @@ local function inboxCacheBuild()
                 -- Contributed by Scott Centoni
                 table.insert(inboxCache, newHash(
                         'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', not wasReturned, 'cod', cod,
-                        'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01"
+                        'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01",
+                        'subject', subject, 'isInvoice', itemName and true or nil,
+                        'sig', itemSignature(i, 0), 'mailSig', mailSig
                 ))
                 if not issecretvalue(money) then S.inboxCash = S.inboxCash + money end
             end
@@ -116,7 +174,9 @@ local function inboxCacheBuild()
                 if itemName and _matchesFilter(itemName) then
                     table.insert(inboxCache, newHash(
                             'index', i, 'attachment', j, 'sender', sender, 'bmid', daysLeft..subject..j, 'returnable', canReturnItem, 'cod', cod,
-                            'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture
+                            'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture,
+                            'subject', subject, 'itemID', itemID, 'maxStack', _maxStack(itemID), 'classID', _classID(itemID),
+                            'sig', itemSignature(i, j), 'mailSig', mailSig
                     ))
                     S.numInboxItems = S.numInboxItems + 1
                 end
@@ -133,5 +193,149 @@ local function inboxCacheBuild()
     table.sort(inboxCache, _sortInboxFunc)
 end
 
+--[[----------------------------------------------------------------------------
+Groups (for the modern UI)
+
+Built from inboxCache, so the search filter applies. Each group:
+  key, label, texture, itemID, classID, children (cache entries),
+  qty (items) or money (gold group), stacks, mails, soonest (min daysLeft),
+  hasCOD
+"item" view: one group per itemID, plus one "money" group.
+"mail" view: one group per mail index.
+------------------------------------------------------------------------------]]
+local groups, groupByKey, _groupMails = {}, {}, {}
+
+local function _newGroup(key, entry)
+    local g = {
+        key = key, children = {}, qty = 0, money = 0, stacks = 0, mails = 0,
+        soonest = entry.daysLeft, hasCOD = false, texture = entry.texture,
+    }
+    groups[#groups + 1] = g
+    groupByKey[key] = g
+    _groupMails[g] = {}
+    return g
+end
+
+local function _addToGroup(g, entry)
+    local children = g.children
+    children[#children + 1] = entry
+    if entry.money then
+        if not issecretvalue(entry.money) then g.money = g.money + entry.money end
+    else
+        g.stacks = g.stacks + 1
+        if entry.qty and not issecretvalue(entry.qty) then g.qty = g.qty + entry.qty end
+    end
+    if not _groupMails[g][entry.index] then
+        _groupMails[g][entry.index] = true
+        g.mails = g.mails + 1
+    end
+    if entry.daysLeft and (not g.soonest or entry.daysLeft < g.soonest) then
+        g.soonest = entry.daysLeft
+    end
+    if entry.cod and not issecretvalue(entry.cod) and entry.cod > 0 then
+        g.hasCOD = true
+    end
+end
+
+local function _byExpiry(a, b)
+    if a.daysLeft ~= b.daysLeft then return (a.daysLeft or 0) < (b.daysLeft or 0) end
+    if a.index ~= b.index then return a.index > b.index end
+    return (a.attachment or 0) < (b.attachment or 0)
+end
+
+local function _byAttachment(a, b)
+    return (a.attachment or 0) < (b.attachment or 0)
+end
+
+-- Returns the list of groups for the given view ("item" or "mail").
+-- The returned tables are reused on the next call.
+local function buildGroups(view)
+    wipe(groups)
+    wipe(groupByKey)
+    wipe(_groupMails)
+    for _, entry in ipairs(inboxCache) do
+        local key
+        if view == "mail" then
+            key = entry.index
+        elseif entry.money then
+            key = "money"
+        else
+            key = entry.itemID or entry.itemLink
+        end
+        local g = groupByKey[key]
+        if not g then
+            g = _newGroup(key, entry)
+            if view == "mail" then
+                g.index = entry.index
+                g.label = entry.subject
+                g.sender = entry.sender
+                g.mailSig = entry.mailSig
+                g.returnable = entry.returnable
+            elseif entry.money then
+                g.label = L["Cash"]
+                g.isMoney = true
+            else
+                g.itemID = entry.itemID
+                g.classID = entry.classID
+                g.maxStack = entry.maxStack
+                g.label = entry.itemLink and _sortNameCache[entry.itemLink] or entry.itemLink
+                g.link = entry.itemLink
+            end
+        end
+        _addToGroup(g, entry)
+    end
+    for _, g in ipairs(groups) do
+        table.sort(g.children, view == "mail" and _byAttachment or _byExpiry)
+    end
+    if view == "mail" then
+        table.sort(groups, function(a, b) return a.index < b.index end)
+    else
+        table.sort(groups, function(a, b)
+            if a.isMoney ~= b.isMoney then return a.isMoney and true or false end
+            return tostring(a.label or "") < tostring(b.label or "")
+        end)
+    end
+    return groups
+end
+
+-- Find the current (index, attachment) of an action target.
+-- Checks the stored position first, then scans for the signature.
+-- whole = true matches on the mail signature (return/delete/loot mail); in that
+-- case an ambiguous signature (more than one mail) resolves to nil.
+local function resolve(index, attachment, sig, whole)
+    local num = GetInboxNumItems()
+    if whole then
+        if index and index <= num and mailSignature(index) == sig then
+            return index
+        end
+        local found
+        for i = num, 1, -1 do
+            if mailSignature(i) == sig then
+                if found then return nil end -- ambiguous
+                found = i
+            end
+        end
+        return found
+    end
+    if index and index <= num and itemSignature(index, attachment) == sig then
+        return index, attachment
+    end
+    -- Identical attachments are interchangeable: take the highest index first so
+    -- auto-deleted empty mails only shift mails that were already handled.
+    for i = num, 1, -1 do
+        if attachment == 0 then
+            if itemSignature(i, 0) == sig then return i, 0 end
+        else
+            for j = 1, ATTACHMENTS_MAX_RECEIVE do
+                if itemSignature(i, j) == sig then return i, j end
+            end
+        end
+    end
+end
+
 ns.inboxCacheBuild = inboxCacheBuild
 ns.matchesFilter = _matchesFilter
+ns.buildGroups = buildGroups
+ns.mailSignature = mailSignature
+ns.itemSignature = itemSignature
+ns.resolve = resolve
