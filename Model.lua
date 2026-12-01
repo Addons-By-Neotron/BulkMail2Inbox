@@ -301,8 +301,10 @@ end
 -- Find the current (index, attachment) of an action target.
 -- Checks the stored position first, then scans for the signature.
 -- whole = true matches on the mail signature (return/delete/loot mail); in that
--- case an ambiguous signature (more than one mail) resolves to nil.
-local function resolve(index, attachment, sig, whole)
+-- case an ambiguous signature (more than one mail) resolves to nil, unless
+-- anyMatch is set (identical mails are interchangeable, e.g. empty ones).
+local function resolve(index, attachment, sig, whole, anyMatch)
+    if not sig then return nil end
     local num = GetInboxNumItems()
     if whole then
         if index and index <= num and mailSignature(index) == sig then
@@ -311,6 +313,7 @@ local function resolve(index, attachment, sig, whole)
         local found
         for i = num, 1, -1 do
             if mailSignature(i) == sig then
+                if anyMatch then return i end
                 if found then return nil end -- ambiguous
                 found = i
             end
