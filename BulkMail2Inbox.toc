@@ -26,4 +26,5 @@ Model.lua
 TakeN.lua
 TakeQueue.lua
 UI\Legacy.lua
+UI\Modern.lua
 
