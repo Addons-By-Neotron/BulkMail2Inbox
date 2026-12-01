@@ -21,5 +21,8 @@
 
 embeds.xml
 Locales.xml
-BulkMailInbox.lua
+Core.lua
+Model.lua
+TakeQueue.lua
+UI\Legacy.lua
 
