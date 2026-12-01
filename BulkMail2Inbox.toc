@@ -23,6 +23,7 @@ embeds.xml
 Locales.xml
 Core.lua
 Model.lua
+TakeN.lua
 TakeQueue.lua
 UI\Legacy.lua
 
