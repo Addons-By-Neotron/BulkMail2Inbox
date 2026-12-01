@@ -158,7 +158,7 @@ local function inboxCacheBuild()
                 table.insert(inboxCache, newHash(
                         'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', not wasReturned, 'cod', cod,
                         'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01",
-                        'subject', subject, 'isInvoice', itemName and true or nil,
+                        'subject', subject, 'isInvoice', itemName and true or nil, 'wasReturned', wasReturned and true or nil,
                         'sig', itemSignature(i, 0), 'mailSig', mailSig
                 ))
                 if not issecretvalue(money) then S.inboxCash = S.inboxCash + money end
@@ -176,6 +176,7 @@ local function inboxCacheBuild()
                             'index', i, 'attachment', j, 'sender', sender, 'bmid', daysLeft..subject..j, 'returnable', canReturnItem, 'cod', cod,
                             'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture,
                             'subject', subject, 'itemID', itemID, 'maxStack', _maxStack(itemID), 'classID', _classID(itemID),
+                            'wasReturned', wasReturned and true or nil,
                             'sig', itemSignature(i, j), 'mailSig', mailSig
                     ))
                     S.numInboxItems = S.numInboxItems + 1
@@ -271,6 +272,7 @@ local function buildGroups(view)
                 g.sender = entry.sender
                 g.mailSig = entry.mailSig
                 g.returnable = entry.returnable
+                g.wasReturned = entry.wasReturned
             elseif entry.money then
                 g.label = L["Cash"]
                 g.isMoney = true

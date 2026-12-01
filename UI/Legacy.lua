@@ -284,6 +284,8 @@ local function _createOrAttachSearchBar(tooltip)
                 L["Take Cash"], L["Take all money from the mailbox. If the search filter is used,\nmoney will only be taken from mails which the search term."])
         button = _createButton("TA", toolbar, function() takeAll() end, button, -2,
                 L["Take All"], L["Take all items from the mailbox. If the search filter is used,\nonly items matching the search term will be taken."])
+        button = _createButton("UI", toolbar, function() mod:SwitchInboxUI("modern") end, button, -2,
+                L["Modern View"], L["Switch to the modern inbox window."])
 
         mod.buttons.prev = prevButton
         mod.buttons.next = nextButton

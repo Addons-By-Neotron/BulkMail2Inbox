@@ -33,6 +33,8 @@ local function freeBagSlots()
     return free
 end
 
+ns.freeBagSlots = freeBagSlots
+
 local function containerStackCount(bag, slot)
     if C_Container and C_Container.GetContainerItemInfo then
         local info = C_Container.GetContainerItemInfo(bag, slot)

@@ -70,6 +70,13 @@ function mod:OnInitialize()
             sizeMode = "page",
             freePosition = false,
             savedPos = nil,
+            uiStyle = "legacy",
+            view = "item",
+            category = "all",
+            takeNMode = "atLeast",
+            expandedItems = {},
+            modernPos = nil,
+            modernSize = nil,
         }
     }, "Default")
 
@@ -115,6 +122,28 @@ function mod:OnInitialize()
                 min = 0, max = 10, step = 1,
                 get = function() return self.db.char.reserveSlots end,
                 set = function(args,v) self.db.char.reserveSlots = v end,
+            },
+            uiStyle = {
+                name = L["Inbox Window"], type = 'select',
+                desc = L["Classic: the original list with pages. Modern: a scrolling window that groups items, with Item and Mail views and taking a specific amount."],
+                values = { legacy = L["Classic"], modern = L["Modern"] },
+                get = function() return self.db.profile.uiStyle end,
+                set = function(_, v) mod:SwitchInboxUI(v) end,
+                order = 1,
+            },
+            takeNMode = {
+                name = L["Take Amount Mode"], type = 'select',
+                desc = L["How Take... picks whole stacks for the amount entered (modern window)."],
+                values = { atLeast = L["At least"], atMost = L["At most"], nearest = L["Nearest"] },
+                get = function() return self.db.profile.takeNMode end,
+                set = function(_, v) self.db.profile.takeNMode = v end,
+                order = 2,
+            },
+            resetModernSize = {
+                name = L["Reset Window Size"], type = 'execute',
+                desc = L["Size the modern window to the mail frame again."],
+                func = function() self.db.profile.modernSize = nil mod:RefreshInboxGUI(true) end,
+                order = 3,
             },
             disableTooltips = {
                 name = L["Disable Tooltips"], type = 'toggle',
@@ -190,6 +219,7 @@ function mod:OnInitialize()
                     self.db.profile.freePosition = v
                     if not v then
                         self.db.profile.savedPos = nil
+                        self.db.profile.modernPos = nil
                         if mod.inboxGUI then
                             mod.inboxGUI.moved = false
                             mod:RefreshInboxGUI(true)
