@@ -28,16 +28,28 @@ the bottom dispatch between this window and the legacy one.
 local ROW_H = 22
 local INDENT = 16
 local FRAME_W = 620
-local MIN_W, MIN_H = 480, 300
+local MIN_W, MIN_H = 560, 300
 local BTN_W = 58
 local spinnerText = { "   ", ".  ", ".. ", "..." }
 
 local frame, scrollBox, amountFrame
-local selected = {}     -- entryKey -> true
+-- Selection is kept per signature with a count, so it survives mail indices
+-- shifting. Entries with the same signature are interchangeable; the first n
+-- of them (in list order) show as checked.
+local selected = {}     -- sig -> count
+local checked = {}      -- entry -> true, rebuilt with the rows
 local mailExpanded = {} -- mailSig -> expanded (mail view, session only)
 
-local function entryKey(e)
-    return (e.sig or "") .. "@" .. e.index .. ":" .. (e.attachment or 0)
+local function selKey(e)
+    return e.sig or (e.index .. ":" .. (e.attachment or 0))
+end
+
+local function setSelected(e, on)
+    if (checked[e] and true or false) == on then return end
+    local k = selKey(e)
+    local n = (selected[k] or 0) + (on and 1 or -1)
+    selected[k] = n > 0 and n or nil
+    checked[e] = on or nil
 end
 
 local function color(text, c)
@@ -103,11 +115,18 @@ local function buildRows()
     local rows = {}
     local view = profile().view
     local cat = profile().category
-    local present = {}
+    local present, remaining = {}, {}
+    for k, n in pairs(selected) do remaining[k] = n end
+    wipe(checked)
     for _, g in ipairs(ns.buildGroups(view)) do
         local children = {}
         for _, e in ipairs(g.children) do
-            present[entryKey(e)] = true
+            local k = selKey(e)
+            present[k] = (present[k] or 0) + 1
+            if (remaining[k] or 0) > 0 then
+                checked[e] = true
+                remaining[k] = remaining[k] - 1
+            end
             if cat == "all" or entryCategory(e) == cat then
                 children[#children + 1] = e
             end
@@ -124,9 +143,10 @@ local function buildRows()
             end
         end
     end
-    -- drop selections that no longer exist
-    for k in pairs(selected) do
-        if not present[k] then selected[k] = nil end
+    -- drop selections for items that are gone
+    for k, n in pairs(selected) do
+        local p = present[k] or 0
+        if n > p then selected[k] = p > 0 and p or nil end
     end
     return rows
 end
@@ -148,11 +168,17 @@ local function takeEntries(list)
 end
 
 local function takeSelected()
-    local list = {}
+    local list, remaining = {}, {}
+    for k, n in pairs(selected) do remaining[k] = n end
     for _, e in ipairs(inboxCache) do
-        if selected[entryKey(e)] then list[#list + 1] = e end
+        local k = selKey(e)
+        if (remaining[k] or 0) > 0 then
+            list[#list + 1] = e
+            remaining[k] = remaining[k] - 1
+        end
     end
     wipe(selected)
+    wipe(checked)
     takeEntries(list)
 end
 
@@ -369,13 +395,13 @@ end
 
 local function setChildrenSelected(children, value)
     for _, e in ipairs(children) do
-        selected[entryKey(e)] = value or nil
+        setSelected(e, value)
     end
 end
 
 local function allSelected(children)
     for _, e in ipairs(children) do
-        if not selected[entryKey(e)] then return false end
+        if not checked[e] then return false end
     end
     return #children > 0
 end
@@ -394,8 +420,7 @@ local function rowOnClick(row, button)
             end
             return
         end
-        local k = entryKey(e)
-        selected[k] = not selected[k] or nil
+        setSelected(e, not checked[e])
     else
         setExpanded(data.group, data.view, not isExpanded(data.group, data.view))
     end
@@ -407,7 +432,7 @@ local function checkOnClick(cb)
     if not data then return end
     local on = cb:GetChecked() and true or false
     if data.kind == "child" then
-        selected[entryKey(data.entry)] = on or nil
+        setSelected(data.entry, on)
     else
         setChildrenSelected(data.children, on)
     end
@@ -519,7 +544,7 @@ local function initRow(row, data)
         local e = data.entry
         row.arrow:Hide()
         row.bg:SetColorTexture(0, 0, 0, 0)
-        row.check:SetChecked(selected[entryKey(e)] and true or false)
+        row.check:SetChecked(checked[e] and true or false)
         row.icon:SetTexture(e.texture)
         row.name:SetText(e.itemLink or L["Cash"])
         local cod = isCOD(e) and (" " .. color(L["COD"], "ff4040")) or ""
@@ -742,6 +767,7 @@ local function createFrame()
         ns.updateSpinner()
         S.filterText = text
         wipe(selected)
+        wipe(checked)
         mod:RefreshInboxGUI()
     end)
     f.search = search
@@ -792,7 +818,7 @@ local function createFrame()
     f.takeGold = footerButton(f, L["Take Gold"], 90, L["Take all money from the mailbox. If the search filter is used,\nmoney will only be taken from mails which the search term."], function() ns.takeAll(true) end)
     f.takeGold:SetPoint("LEFT", f.goldText, "RIGHT", 8, 0)
 
-    f.clearSelected = footerButton(f, L["Clear"], 64, L["Clear the list of selected items."], function() wipe(selected) refreshList() end)
+    f.clearSelected = footerButton(f, L["Clear"], 64, L["Clear the list of selected items."], function() wipe(selected) wipe(checked) refreshList() end)
     f.clearSelected:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -10, 30)
     f.takeSelected = footerButton(f, L["Take Selected"], 110, L["Take all selected items from the mailbox."], takeSelected)
     f.takeSelected:SetPoint("RIGHT", f.clearSelected, "LEFT", -2, 0)
@@ -807,7 +833,7 @@ local function createFrame()
         S.takeAllInProgress = nil
         updateFooter()
     end)
-    f.cancel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -10, 6)
+    f.cancel:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -26, 6)
     f.progress = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
     f.progress:SetPoint("RIGHT", f.cancel, "LEFT", -6, 0)
     f.progress:SetWidth(80)
@@ -860,6 +886,8 @@ function Modern:Hide()
     mod:SmartCancelTimer('BMI_takeAll')
     mod:SmartCancelTimer('BMI_TakeNextItem')
     mod:SmartCancelTimer('BMI_RefreshInboxGUI')
+    -- the timers driving a take run are gone, so the run is over
+    S.takeAllInProgress = false
     if frame then
         frame.moved = nil
         frame:Hide()

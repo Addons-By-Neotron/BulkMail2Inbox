@@ -196,7 +196,7 @@ local function _execute(a)
     local reserve = mod.db.char.reserveSlots or 0
 
     if op == "item" then
-        if runMode == "cash" or (S.invFull and not mod.db.char.takeStackable) then return false end
+        if (runMode == "cash" and not a.explicit) or (S.invFull and not mod.db.char.takeStackable) then return false end
         local i, j = ns.resolve(a.index, a.attachment, a.sig)
         if not i then return false end
         local _, _, _, subject, _, cod = GetInboxHeaderInfo(i)
@@ -291,11 +291,17 @@ local function _start(mode)
     roundProgress = false
     qpos = 1
     S.takeAllInProgress = true
-    mod:TakeNextItemFromMailbox()
+    if hasCommandPending and C_Mail.IsCommandPending() then
+        -- a mail command (ours or another addon's) is still in flight
+        mod:ScheduleNextMailAction()
+    else
+        mod:TakeNextItemFromMailbox()
+    end
 end
 
 local function _resetRun()
     mod:SmartCancelTimer('BMI_takeAll')
+    mod:SmartCancelTimer('BMI_TakeNextItem')
     S.invFull = false
     stoppedForReserve = nil
     expectedFree = nil
@@ -306,8 +312,15 @@ local function _nextRound()
     if not S.takeAllInProgress then return end
     round = round + 1
     roundProgress = false
+    -- keep explicit actions added while the rescan was pending
+    local keep = {}
+    for i = qpos, #queue do keep[#keep + 1] = queue[i] end
     inboxCacheBuild()
     scanInbox(runMode == "cash")
+    if #keep > 0 then
+        for _, a in ipairs(keep) do queue[#queue + 1] = a end
+        table.sort(queue, _byMailOrder)
+    end
     mod:TakeNextItemFromMailbox()
 end
 
@@ -323,19 +336,38 @@ local function _finish()
     return mod:RefreshInboxGUI()
 end
 
--- Run explicit actions. entries are inbox cache entries (money or item).
-local function takeEntries(entries)
+-- Queue explicit actions. If a run is going, they join it (the not yet run
+-- part of the queue is re-sorted); otherwise a new "list" run starts.
+local function _enqueue(actions)
+    if #actions == 0 then return end
+    for _, a in ipairs(actions) do a.explicit = true end
+    if S.takeAllInProgress then
+        local pending = {}
+        for i = qpos, #queue do pending[#pending + 1] = queue[i] end
+        for _, a in ipairs(actions) do pending[#pending + 1] = a end
+        table.sort(pending, _byMailOrder)
+        for i = #queue, qpos, -1 do queue[i] = nil end
+        for _, a in ipairs(pending) do queue[#queue + 1] = a end
+        return
+    end
     _resetRun()
     wipe(queue)
-    for _, e in ipairs(entries) do
-        if e.money then
-            queue[#queue + 1] = _newAction("money", e.index, 0, e.sig)
-        elseif e.attachment then
-            queue[#queue + 1] = _newAction("item", e.index, e.attachment, e.sig)
-        end
-    end
+    for _, a in ipairs(actions) do queue[#queue + 1] = a end
     table.sort(queue, _byMailOrder)
     _start("list")
+end
+
+-- Take explicit entries (inbox cache entries, money or item).
+local function takeEntries(entries)
+    local actions = {}
+    for _, e in ipairs(entries) do
+        if e.money then
+            actions[#actions + 1] = _newAction("money", e.index, 0, e.sig)
+        elseif e.attachment then
+            actions[#actions + 1] = _newAction("item", e.index, e.attachment, e.sig)
+        end
+    end
+    _enqueue(actions)
 end
 
 -- Legacy entry point: take everything (filtered), only cash, or the selection.
@@ -358,17 +390,14 @@ end
 
 -- Queue whole-mail actions ("return" / "delete") for the given cache entries.
 local function mailAction(op, entries)
-    _resetRun()
-    wipe(queue)
-    local seen = {}
+    local actions, seen = {}, {}
     for _, e in ipairs(entries) do
         if not seen[e.index] then
             seen[e.index] = true
-            queue[#queue + 1] = _newAction(op, e.index, nil, e.mailSig)
+            actions[#actions + 1] = _newAction(op, e.index, nil, e.mailSig)
         end
     end
-    table.sort(queue, _byMailOrder)
-    _start("list")
+    _enqueue(actions)
 end
 
 ns.takeAll = takeAll
