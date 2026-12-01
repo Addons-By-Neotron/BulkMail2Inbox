@@ -117,6 +117,8 @@ function mod:HideInboxGUI()
     mod:SmartCancelTimer('BMI_takeAll')
     mod:SmartCancelTimer('BMI_TakeNextItem')
     mod:SmartCancelTimer('BMI_RefreshInboxGUI')
+    -- the timers driving a take run are gone, so the run is over
+    S.takeAllInProgress = false
 
     if mod._toolbar then
         mod._toolbar:Hide()

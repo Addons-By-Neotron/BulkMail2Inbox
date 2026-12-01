@@ -143,20 +143,26 @@ end
 
 local function inboxCacheBuild()
     local start = GetTime()
-    for k in ipairs(inboxCache) do inboxCache[k] = del(inboxCache[k]) end
+    -- Entries are not recycled: the modern UI and queued actions may still hold
+    -- references to the previous ones (they resolve by signature).
+    wipe(inboxCache)
     S.inboxCash, S.numInboxItems = 0, 0
     local shown, total = GetInboxNumItems()
     S.numMailsShown, S.numMailsTotal = shown or 0, total or shown or 0
     for i = 1, GetInboxNumItems() do
         local _, _, sender, subject, money, cod, daysLeft, numItems, _, wasReturned, _, canReply, isGM = GetInboxHeaderInfo(i)
         local mailSig = mailSignature(i)
+        local canReturnMail = not wasReturned
+        if isGM or not canReply or _isAHSentMail(subject) then
+            canReturnMail = false
+        end
         if money > 0 then
             local _, itemName = GetInboxInvoiceInfo(i)
             local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
             if _matchesFilter(title) then
                 -- Contributed by Scott Centoni
                 table.insert(inboxCache, newHash(
-                        'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', not wasReturned, 'cod', cod,
+                        'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', canReturnMail, 'cod', cod,
                         'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01",
                         'subject', subject, 'isInvoice', itemName and true or nil, 'wasReturned', wasReturned and true or nil,
                         'sig', itemSignature(i, 0), 'mailSig', mailSig
