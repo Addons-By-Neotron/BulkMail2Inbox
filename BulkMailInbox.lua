@@ -27,6 +27,10 @@ local hasCommandPending = C_Mail and C_Mail.IsCommandPending
 local issecretvalue = issecretvalue or function() return false end
 local GetCoinTextureString = GetCoinTextureString or (C_CurrencyInfo and C_CurrencyInfo.GetCoinTextureString)
 local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+local GetContainerNumFreeSlots = (C_Container and C_Container.GetContainerNumFreeSlots) or GetContainerNumFreeSlots
+local GetContainerNumSlots = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+local GetContainerItemID = (C_Container and C_Container.GetContainerItemID) or GetContainerItemID
+local NUM_BAG_SLOTS = NUM_BAG_SLOTS or 4
 
 local sortFields, markTable  -- tables
 local ibIndex, ibAttachIndex, numInboxItems, inboxCash, cleanPass, cashOnly, markOnly, takeAllInProgress, invFull, filterText -- variables
@@ -112,6 +116,62 @@ local function _matchesFilter(text)
     return text:lower():find(filterText, 1, true) ~= nil
 end
 
+--[[----------------------------------------------------------------------------
+Bag space
+------------------------------------------------------------------------------]]
+-- Free slots in general-purpose bags (backpack + equipped bags; profession
+-- and reagent bags are not counted, so this errs on the safe side).
+local function freeBagSlots()
+    local free = 0
+    for bag = 0, NUM_BAG_SLOTS do
+        local n, family = GetContainerNumFreeSlots(bag)
+        if n and (family == nil or family == 0) then
+            free = free + n
+        end
+    end
+    return free
+end
+
+local function containerStackCount(bag, slot)
+    if C_Container and C_Container.GetContainerItemInfo then
+        local info = C_Container.GetContainerItemInfo(bag, slot)
+        return info and info.stackCount
+    end
+    return select(2, GetContainerItemInfo(bag, slot))
+end
+
+-- True if count of itemID can be merged into a partial stack already in the bags.
+local function stackFitsInBags(itemID, count)
+    if not itemID or not count then return false end
+    local maxStack = select(8, GetItemInfo(itemID))
+    if not maxStack or maxStack <= 1 then return false end
+    for bag = 0, NUM_BAG_SLOTS do
+        for slot = 1, GetContainerNumSlots(bag) or 0 do
+            if GetContainerItemID(bag, slot) == itemID then
+                local cnt = containerStackCount(bag, slot)
+                if cnt and not issecretvalue(cnt) and cnt + count <= maxStack then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local stoppedForReserve
+-- Free slots we expect after the takes issued this run. Bag contents can lag
+-- behind the mail server, so checks use min(actual, expected) to never
+-- overshoot the reserve. Only shrinks during a run; reset on a fresh run.
+local expectedFree
+
+local function effectiveFreeSlots()
+    local free = freeBagSlots()
+    if expectedFree and expectedFree < free then
+        free = expectedFree
+    end
+    return free
+end
+
 -- markedSlots is resolved from markTable before taking, so the take loop
 -- doesn't need to reconstruct bmid keys (which drift due to daysLeft changing).
 local markedSlots = {}
@@ -164,8 +224,14 @@ end
 local function takeAll(cash, mark)
     -- Ace3 timers only allow one arg so support that hack
     if type(cash) == "table" then
+        -- continuation pass scheduled by TakeNextItemFromMailbox
         mark = cash.markOnly
         cash = cash.cashOnly
+    else
+        -- fresh run started by the user: re-check bag space from scratch
+        invFull = false
+        stoppedForReserve = nil
+        expectedFree = nil
     end
 
     cashOnly = cash
@@ -211,6 +277,7 @@ function mod:OnInitialize()
             takeAll = true,
             inboxUI = true,
             takeStackable = true,
+            reserveSlots = 1,
             sortField = 1,
         },
         profile = {
@@ -263,6 +330,13 @@ function mod:OnInitialize()
                 desc = L["Continue taking partial stacks of stackable items even if the mailbox is full."],
                 get = function() return self.db.char.takeStackable end,
                 set = function(args,v) self.db.char.takeStackable = v end,
+            },
+            reserveSlots = {
+                name = L["Keep Free Bag Slots"], type = 'range',
+                desc = L["Stop taking items when only this many bag slots are free. Items that fit on an existing stack in your bags are still taken."],
+                min = 0, max = 10, step = 1,
+                get = function() return self.db.char.reserveSlots end,
+                set = function(args,v) self.db.char.reserveSlots = v end,
             },
             disableTooltips = {
                 name = L["Disable Tooltips"], type = 'toggle',
@@ -625,6 +699,10 @@ function mod:TakeNextItemFromMailbox()
         if cleanPass or numMails <= 0 then
             takeAllInProgress = false
             invFull = false
+            if stoppedForReserve then
+                stoppedForReserve = nil
+                self:Print(fmt(L["Stopped taking items to keep %d bag slot(s) free."], mod.db.char.reserveSlots))
+            end
             return self:RefreshInboxGUI()
         else
             ibIndex = numMails
@@ -650,14 +728,26 @@ function mod:TakeNextItemFromMailbox()
         ibAttachIndex = ibAttachIndex + 1
     end
 
-    -- Fast path: loot entire mail at once when no filtering is needed
+    -- Fast path: loot entire mail at once when no filtering is needed and
+    -- every attachment fits while still leaving the reserved bag slots free.
+    local reserve = mod.db.char.reserveSlots or 0
+    local fitsWholeMail, freeAfterLoot = true, nil
+    if curAttachIndex == 0 and item then
+        local numAttachments = 0
+        for j = 1, ATTACHMENTS_MAX_RECEIVE do
+            if GetInboxItem(curIndex, j) then numAttachments = numAttachments + 1 end
+        end
+        freeAfterLoot = effectiveFreeSlots() - numAttachments
+        fitsWholeMail = freeAfterLoot >= reserve
+    end
     if curAttachIndex == 0 and not cashOnly and not markOnly
             and (not filterText or filterText == "")
-            and cod == 0 and not invFull
+            and cod == 0 and not invFull and fitsWholeMail
             and (money > 0 or item)
             and not string.find(subject, "Sale Pending") then
         if item then
             AutoLootMailItem(curIndex)
+            expectedFree = freeAfterLoot
         end
         if money > 0 then
             TakeInboxMoney(curIndex)
@@ -671,7 +761,7 @@ function mod:TakeNextItemFromMailbox()
         return
     end
 
-    local itemName, _, _, itemCount = GetInboxItem(curIndex, curAttachIndex)
+    local itemName, itemID, _, itemCount = GetInboxItem(curIndex, curAttachIndex)
     local slotKey = curIndex * 1000 + curAttachIndex
 
     if (sender == "The Postmaster" or sender == "Thaumaturge Vashreen") and not itemName and money == 0 and not item then
@@ -695,13 +785,23 @@ function mod:TakeNextItemFromMailbox()
                 TakeInboxMoney(curIndex)
             end
         elseif not cashOnly and cod == 0 then
+            -- Treat the bags as full once only the reserved slots are left
+            local free = effectiveFreeSlots()
+            if not invFull and free <= reserve then
+                invFull = true
+                stoppedForReserve = reserve > 0
+            end
             cleanPass = invFull -- this ensures we'll die properly after a full mailbox iteration
             local inboxitem = GetInboxItemLink(curIndex,curAttachIndex)
             if inboxitem and
                     (not invFull or -- inventory not full
-                            (mod.db.char.takeStackable and -- or continue taking stackable items even if full
-                                    itemCount < select(8, GetItemInfo(inboxitem)))) then
+                            (mod.db.char.takeStackable and -- or keep taking items that merge into an existing stack
+                                    stackFitsInBags(itemID, itemCount))) then
                 TakeInboxItem(curIndex, curAttachIndex)
+                if not invFull then
+                    -- may merge into an existing stack, but assume it needs a slot
+                    expectedFree = free - 1
+                end
                 markedSlots[slotKey] = nil
                 actionTaken = true
             end
@@ -835,6 +935,11 @@ function mod:HideInboxGUI()
         mod._toolbar:SetParent(nil)
     end
 
+    if mod.tooltipShowing then
+        mod.tooltipShowing = nil
+        mod:UnregisterEvent("MODIFIER_STATE_CHANGED")
+    end
+
     local tooltip = mod.inboxGUI
     if tooltip then
         mod.inboxGUI = nil
@@ -846,6 +951,14 @@ function mod:HideInboxGUI()
         tooltip:SetFrameStrata("TOOLTIP")
         tooltip.moved = nil
         tooltip:SetScale(GameTooltip:GetScale())
+        -- LibQTip pools frames across addons: hand it back without keyboard
+        -- capture so another addon's tooltip can't swallow keys.
+        tooltip:SetScript("OnKeyDown", nil)
+        tooltip:SetScript("OnKeyUp", nil)
+        if not InCombatLockdown() then
+            tooltip:SetPropagateKeyboardInput(true)
+            tooltip:EnableKeyboard(false)
+        end
         QTIP:Release(tooltip)
     end
     mod._wantGui = nil
@@ -872,8 +985,7 @@ local function _onLeaveFunc(frame, info)
     if mod.tooltipShowing == frame then
         GameTooltip:Hide()
         mod.tooltipShowing = nil
-        frame:SetScript("OnKeyUp", nil)
-        frame:SetScript("OnKeyDown", nil)
+        mod:UnregisterEvent("MODIFIER_STATE_CHANGED")
     end
 end
 
@@ -907,8 +1019,9 @@ local function _onEnterFunc(frame, info)  -- contributed by bigzero
         GameTooltip:AddLine(COD_AMOUNT..": "..GetCoinTextureString(info.cod), "", 1, 1, 1)
     end
     GameTooltip:Show()
-    frame:SetScript("OnKeyDown", _toggleCompareItem)
-    frame:SetScript("OnKeyUp", _toggleCompareItem)
+    -- Toggle the comparison tooltip when shift is pressed/released while hovering.
+    -- Uses the event rather than key scripts so no frame needs keyboard input.
+    mod:RegisterEvent("MODIFIER_STATE_CHANGED", _toggleCompareItem)
 end
 
 local function _createButton(title, parent, onclick, anchorTo, xoffset, tooltipHeader, tooltipText)
@@ -1266,18 +1379,32 @@ function mod:ShowInboxGUI()
                 baseOnMouseWheel(self, delta)
             end
         end)
-        tooltip:EnableKeyboard(true)
-        tooltip:SetPropagateKeyboardInput(true)
+        -- A/D page through the list, but only while the mouse is over the
+        -- window; every other key (and A/D elsewhere) passes through to the
+        -- game. Keyboard functions are restricted in combat, so do nothing then.
+        if not InCombatLockdown() then
+            tooltip:EnableKeyboard(true)
+            tooltip:SetPropagateKeyboardInput(true)
+        end
         tooltip:SetScript("OnKeyDown", function(self, key)
-            if key == "A" and startPage > 0 then
-                self:SetPropagateKeyboardInput(false)
-                startPage = startPage - 1
+            if InCombatLockdown() then return end
+            local page
+            if self:IsMouseOver() and not IsModifierKeyDown() then
+                if key == "A" and startPage > 0 then
+                    page = -1
+                elseif key == "D" and mod.buttons.next and mod.buttons.next:IsEnabled() then
+                    page = 1
+                end
+            end
+            self:SetPropagateKeyboardInput(not page)
+            if page then
+                startPage = startPage + page
                 mod:ShowInboxGUI()
-            elseif key == "D" then
-                self:SetPropagateKeyboardInput(false)
-                startPage = startPage + 1
-                mod:ShowInboxGUI()
-            else
+            end
+        end)
+        tooltip:SetScript("OnKeyUp", function(self)
+            -- always rest in the pass-through state
+            if not InCombatLockdown() then
                 self:SetPropagateKeyboardInput(true)
             end
         end)
