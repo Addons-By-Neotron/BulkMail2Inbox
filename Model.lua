@@ -209,6 +209,9 @@ Built from inboxCache, so the search filter applies. Each group:
   hasCOD
 "item" view: one group per itemID, plus one "money" group.
 "mail" view: one group per mail index.
+"sender" view: one group per sender.
+"none" view: a single group holding every entry (a flat list).
+sortBy: "default", "name", "qty", "expiry" or "sender".
 ------------------------------------------------------------------------------]]
 local groups, groupByKey, _groupMails = {}, {}, {}
 
@@ -254,16 +257,81 @@ local function _byAttachment(a, b)
     return (a.attachment or 0) < (b.attachment or 0)
 end
 
--- Returns the list of groups for the given view ("item" or "mail").
--- The returned tables are reused on the next call.
-local function buildGroups(view)
+local function _entryName(e)
+    if e.money then return "" end
+    local link = e.itemLink
+    return tostring(link and _sortNameCache[link] or link or ""):lower()
+end
+
+local function _entryAmount(e)
+    local v = e.money or e.qty or 0
+    return issecretvalue(v) and 0 or v
+end
+
+-- comparators for entries in a flat list (ties: soonest expiry, then inbox position)
+local _entrySorts = {
+    name   = function(a, b) return _entryName(a), _entryName(b), false end,
+    qty    = function(a, b) return _entryAmount(a), _entryAmount(b), true end,
+    sender = function(a, b) return tostring(a.sender or ""):lower(), tostring(b.sender or ""):lower(), false end,
+}
+
+local function _sortEntries(list, sortBy)
+    local get = _entrySorts[sortBy]
+    table.sort(list, function(a, b)
+        if get then
+            local x, y, desc = get(a, b)
+            if x ~= y then
+                if desc then return x > y end
+                return x < y
+            end
+        end
+        return _byExpiry(a, b)
+    end)
+end
+
+local function _groupName(g)
+    return tostring(g.label or ""):lower()
+end
+
+local function _groupAmount(g)
+    return g.isMoney and g.money or g.qty
+end
+
+local function _groupSender(g)
+    if g.sender then return tostring(g.sender):lower() end
+    local first = g.children[1]
+    return first and tostring(first.sender or ""):lower() or ""
+end
+
+local _groupSorts = {
+    name   = function(a, b) return _groupName(a), _groupName(b), false end,
+    qty    = function(a, b) return _groupAmount(a), _groupAmount(b), true end,
+    expiry = function(a, b) return a.soonest or 0, b.soonest or 0, false end,
+    sender = function(a, b) return _groupSender(a), _groupSender(b), false end,
+}
+
+-- default order per view: mails in inbox order, everything else by name
+local function _defaultGroupOrder(view, a, b)
+    if view == "mail" then return a.index < b.index end
+    local x, y = _groupName(a), _groupName(b)
+    if x ~= y then return x < y end
+    return tostring(a.key) < tostring(b.key)
+end
+
+-- Returns the list of groups for the given view ("item", "mail", "sender" or
+-- "none") in the given order. The returned tables are reused on the next call.
+local function buildGroups(view, sortBy)
     wipe(groups)
     wipe(groupByKey)
     wipe(_groupMails)
     for _, entry in ipairs(inboxCache) do
         local key
-        if view == "mail" then
+        if view == "none" then
+            key = "all"
+        elseif view == "mail" then
             key = entry.index
+        elseif view == "sender" then
+            key = "s:" .. tostring(entry.sender or "")
         elseif entry.money then
             key = "money"
         else
@@ -279,6 +347,12 @@ local function buildGroups(view)
                 g.mailSig = entry.mailSig
                 g.returnable = entry.returnable
                 g.wasReturned = entry.wasReturned
+            elseif view == "sender" then
+                g.label = entry.sender or ""
+                g.sender = entry.sender
+                g.isSender = true
+            elseif view == "none" then
+                g.label = ""
             elseif entry.money then
                 g.label = L["Cash"]
                 g.isMoney = true
@@ -293,16 +367,27 @@ local function buildGroups(view)
         _addToGroup(g, entry)
     end
     for _, g in ipairs(groups) do
-        table.sort(g.children, view == "mail" and _byAttachment or _byExpiry)
+        if view == "mail" then
+            table.sort(g.children, _byAttachment)
+        elseif view == "none" or view == "sender" then
+            _sortEntries(g.children, sortBy)
+        else
+            table.sort(g.children, _byExpiry)
+        end
     end
-    if view == "mail" then
-        table.sort(groups, function(a, b) return a.index < b.index end)
-    else
-        table.sort(groups, function(a, b)
-            if a.isMoney ~= b.isMoney then return a.isMoney and true or false end
-            return tostring(a.label or "") < tostring(b.label or "")
-        end)
-    end
+    local get = _groupSorts[sortBy]
+    table.sort(groups, function(a, b)
+        -- the gold group stays on top in the item view
+        if a.isMoney ~= b.isMoney then return a.isMoney and true or false end
+        if get then
+            local x, y, desc = get(a, b)
+            if x ~= y then
+                if desc then return x > y end
+                return x < y
+            end
+        end
+        return _defaultGroupOrder(view, a, b)
+    end)
     return groups
 end
 

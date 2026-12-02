@@ -39,6 +39,7 @@ local frame, scrollBox, amountFrame
 local selected = {}     -- sig -> count
 local checked = {}      -- entry -> true, rebuilt with the rows
 local mailExpanded = {} -- mailSig -> expanded (mail view, session only)
+local senderExpanded = {} -- sender key -> expanded (sender view, session only)
 
 local function selKey(e)
     return e.sig or (e.index .. ":" .. (e.attachment or 0))
@@ -65,6 +66,18 @@ end
 local function daysText(d)
     if not d then return "" end
     return color(fmt("%.1f%s", d, L["d"]), d < 3 and "ff4040" or "a0a0a0")
+end
+
+local PLURAL = {
+    mail  = { L["%d mail"], L["%d mails"] },
+    item  = { L["%d item"], L["%d items"] },
+    stack = { L["%d stack"], L["%d stacks"] },
+}
+
+-- "1 mail" / "2 mails"
+local function count(n, what)
+    local forms = PLURAL[what]
+    return fmt(n == 1 and forms[1] or forms[2], n)
 end
 
 local function isCOD(e)
@@ -95,8 +108,10 @@ Row data
 local function profile() return mod.db.profile end
 
 local function isExpanded(g, view)
-    if view == "mail" then
-        local v = mailExpanded[g.mailSig]
+    if view == "none" then return true end
+    if view == "mail" or view == "sender" then
+        local v
+        if view == "mail" then v = mailExpanded[g.mailSig] else v = senderExpanded[g.key] end
         if v == nil then return true end
         return v
     end
@@ -104,8 +119,11 @@ local function isExpanded(g, view)
 end
 
 local function setExpanded(g, view, value)
+    if view == "none" then return end
     if view == "mail" then
         mailExpanded[g.mailSig] = value
+    elseif view == "sender" then
+        senderExpanded[g.key] = value
     else
         profile().expandedItems[g.key] = value or nil
     end
@@ -122,7 +140,7 @@ local function buildRows()
     local present, remaining = {}, {}
     for k, n in pairs(selected) do remaining[k] = n end
     wipe(checked)
-    for _, g in ipairs(ns.buildGroups(view)) do
+    for _, g in ipairs(ns.buildGroups(view, profile().sortBy)) do
         local children = {}
         for _, e in ipairs(g.children) do
             local k = selKey(e)
@@ -141,10 +159,13 @@ local function buildRows()
             -- mail view: keep showing the whole mail when one item matches
             if view == "mail" then children = g.children end
             local kind = view == "mail" and "mail" or "group"
-            rows[#rows + 1] = { kind = kind, group = g, children = children, view = view }
+            -- the flat list has no header row
+            if view ~= "none" then
+                rows[#rows + 1] = { kind = kind, group = g, children = children, view = view }
+            end
             if isExpanded(g, view) then
                 for _, e in ipairs(children) do
-                    rows[#rows + 1] = { kind = "child", entry = e, group = g, view = view }
+                    rows[#rows + 1] = { kind = "child", entry = e, group = g, view = view, flat = view == "none" }
                 end
             end
         end
@@ -244,7 +265,7 @@ local function updateAmountPreview()
     chosen, total = amountSelection()
     n = tonumber(f.editBox:GetText() or "")
     if not chosen then
-        f.preview:SetText(fmt(L["%d available in %d stacks"], f.available, #f.stacks))
+        f.preview:SetText(fmt(L["%d available in %s"], f.available, count(#f.stacks, "stack")))
         f.ok:Disable()
         return
     end
@@ -253,7 +274,7 @@ local function updateAmountPreview()
     for _, c in ipairs(chosen) do
         if not mails[c.entry.index] then mails[c.entry.index] = true numMails = numMails + 1 end
     end
-    f.preview:SetText(fmt(L["Takes %d of %d (%d stacks from %d mails)"], total, n, #chosen, numMails))
+    f.preview:SetText(fmt(L["Takes %d of %d (%s from %s)"], total, n, count(#chosen, "stack"), count(numMails, "mail")))
     if #chosen > 0 then f.ok:Enable() else f.ok:Disable() end
 end
 
@@ -389,7 +410,7 @@ local function rowOnEnter(row)
     else
         local g = data.group
         GameTooltip:AddLine(g.label or L["Cash"])
-        if g.sender then GameTooltip:AddLine(g.sender, 1, 1, 1) end
+        if g.sender and not g.isSender then GameTooltip:AddLine(g.sender, 1, 1, 1) end
     end
     GameTooltip:Show()
 end
@@ -523,15 +544,26 @@ end
 local function groupInfo(g, children)
     local cod = g.hasCOD and (" " .. color(L["COD"], "ff4040")) or ""
     if g.isMoney then
-        return fmt("%s  %s  %s", moneyText(g.money), fmt(L["%d mails"], g.mails), daysText(g.soonest)) .. cod
+        return fmt("%s  %s  %s", moneyText(g.money), count(g.mails, "mail"), daysText(g.soonest)) .. cod
     end
-    return fmt("%s  %s  %s", color(g.qty, "ffffff"), fmt(L["%d stacks / %d mails"], g.stacks, g.mails), daysText(g.soonest)) .. cod
+    return fmt("%s  %s  %s", color(g.qty, "ffffff"), count(g.stacks, "stack") .. " / " .. count(g.mails, "mail"), daysText(g.soonest)) .. cod
 end
 
 local function mailInfo(g)
     local parts = {}
-    if g.stacks > 0 then parts[#parts + 1] = fmt(L["%d items"], g.stacks) end
+    if g.stacks > 0 then parts[#parts + 1] = count(g.stacks, "item") end
     if g.money > 0 then parts[#parts + 1] = moneyText(g.money) end
+    parts[#parts + 1] = daysText(g.soonest)
+    local s = table.concat(parts, "  ")
+    if g.hasCOD then s = s .. " " .. color(L["COD"], "ff4040") end
+    return s
+end
+
+local function senderInfo(g)
+    local parts = {}
+    if g.stacks > 0 then parts[#parts + 1] = count(g.stacks, "item") end
+    if g.money > 0 then parts[#parts + 1] = moneyText(g.money) end
+    parts[#parts + 1] = count(g.mails, "mail")
     parts[#parts + 1] = daysText(g.soonest)
     local s = table.concat(parts, "  ")
     if g.hasCOD then s = s .. " " .. color(L["COD"], "ff4040") end
@@ -544,7 +576,7 @@ local function initRow(row, data)
     local child = data.kind == "child"
     local g = data.group
     row.arrow:ClearAllPoints()
-    row.arrow:SetPoint("LEFT", row, "LEFT", 4 + (child and INDENT or 0), 0)
+    row.arrow:SetPoint("LEFT", row, "LEFT", 4 + ((child and not data.flat) and INDENT or 0), 0)
 
     if child then
         local e = data.entry
@@ -558,6 +590,8 @@ local function initRow(row, data)
             row.info:SetText(fmt("%s  %s  %s", moneyText(e.money), e.sender or "", daysText(e.daysLeft)) .. cod)
         elseif data.view == "mail" then
             row.info:SetText(fmt("x%s", tostring(e.qty or 1)) .. cod)
+        elseif data.view == "sender" then
+            row.info:SetText(fmt("x%s  %s", tostring(e.qty or 1), daysText(e.daysLeft)) .. cod)
         else
             row.info:SetText(fmt("x%s  %s  %s", tostring(e.qty or 1), e.sender or "", daysText(e.daysLeft)) .. cod)
         end
@@ -597,6 +631,18 @@ local function initRow(row, data)
                 function() returnMail(first) end)
         setButton(row, 3, L["Delete"], g.wasReturned, L["Delete this mail (returned mail only)."],
                 function() deleteMail(first) end)
+        return
+    end
+
+    if g.isSender then
+        row.icon:SetTexture(g.texture)
+        row.name:SetText(color(g.label ~= "" and g.label or UNKNOWN, "ffd200"))
+        row.info:SetText(senderInfo(g))
+        local list = takeable(data.children)
+        setButton(row, 1, L["Take"], #list > 0, L["Take everything from this sender."],
+                function() takeEntries(data.children) end)
+        setButton(row, 2)
+        setButton(row, 3)
         return
     end
 
@@ -650,8 +696,7 @@ end
 function refreshList()
     if not frame then return end
     local p = profile()
-    frame.viewItem:SetEnabled(p.view ~= "item")
-    frame.viewMail:SetEnabled(p.view ~= "mail")
+    frame.viewMenu:GenerateMenu()
     frame.category:GenerateMenu()
     local rows = buildRows()
     frame.empty:SetShown(#rows == 0)
@@ -701,8 +746,33 @@ local function footerButton(parent, text, width, tip, onClick)
     return b
 end
 
-local function setView(view)
-    profile().view = view
+local VIEWS = { "item", "mail", "sender", "none" }
+local VIEW_LABEL = { item = L["Item"], mail = L["Mail"], sender = L["Sender"], none = L["None"] }
+local SORTS = { "default", "name", "qty", "expiry", "sender" }
+local SORT_LABEL = {
+    default = L["Default"], name = L["Name"], qty = L["Quantity"],
+    expiry = L["Expiry"], sender = L["Sender"],
+}
+
+local function isView(v)
+    local cur = profile().view
+    if not VIEW_LABEL[cur] then cur = "item" end
+    return cur == v
+end
+
+local function setView(v)
+    profile().view = v
+    refreshList()
+end
+
+local function isSort(v)
+    local cur = profile().sortBy
+    if not SORT_LABEL[cur] then cur = "default" end
+    return cur == v
+end
+
+local function setSort(v)
+    profile().sortBy = v
     refreshList()
 end
 
@@ -719,7 +789,7 @@ end
 
 local function expandAll(value)
     local view = profile().view
-    for _, g in ipairs(ns.buildGroups(view)) do
+    for _, g in ipairs(ns.buildGroups(view, profile().sortBy)) do
         setExpanded(g, view, value)
     end
     refreshList()
@@ -780,15 +850,34 @@ local function createFrame()
     end)
     f.search = search
 
-    local viewItem = footerButton(f, L["Item"], 56, L["One row per item, all stacks combined."], function() setView("item") end)
-    viewItem:SetPoint("LEFT", search, "RIGHT", 10, 0)
-    local viewMail = footerButton(f, L["Mail"], 56, L["One row per mail, with its attachments underneath."], function() setView("mail") end)
-    viewMail:SetPoint("LEFT", viewItem, "RIGHT", 2, 0)
-    f.viewItem, f.viewMail = viewItem, viewMail
+    local viewMenu = CreateFrame("DropdownButton", nil, f, "WowStyle1DropdownTemplate")
+    viewMenu:SetWidth(110)
+    viewMenu:SetPoint("LEFT", search, "RIGHT", 10, 0)
+    viewMenu:SetupMenu(function(_, root)
+        root:CreateTitle(L["Group by"])
+        for _, v in ipairs(VIEWS) do
+            root:CreateRadio(VIEW_LABEL[v], isView, setView, v)
+        end
+        root:CreateDivider()
+        root:CreateTitle(L["Sort by"])
+        for _, v in ipairs(SORTS) do
+            root:CreateRadio(SORT_LABEL[v], isSort, setSort, v)
+        end
+    end)
+    -- both sections have a selection; show the grouping, plus the sort when it isn't the default
+    viewMenu:SetSelectionText(function()
+        local p = profile()
+        local text = VIEW_LABEL[p.view] or VIEW_LABEL.item
+        if SORT_LABEL[p.sortBy] and p.sortBy ~= "default" then
+            text = text .. ", " .. SORT_LABEL[p.sortBy]
+        end
+        return text
+    end)
+    f.viewMenu = viewMenu
 
     local category = CreateFrame("DropdownButton", nil, f, "WowStyle1DropdownTemplate")
-    category:SetWidth(120)
-    category:SetPoint("LEFT", viewMail, "RIGHT", 8, 0)
+    category:SetWidth(110)
+    category:SetPoint("LEFT", viewMenu, "RIGHT", 8, 0)
     category:SetupMenu(function(_, root)
         for _, c in ipairs(CATEGORIES) do
             local radio = root:CreateRadio(CATEGORY_LABEL[c], isCategory, setCategory, c)

@@ -72,6 +72,7 @@ function mod:OnInitialize()
             savedPos = nil,
             uiStyle = "legacy",
             view = "item",
+            sortBy = "default",
             category = "all",
             takeNMode = "atLeast",
             expandedItems = {},
@@ -89,149 +90,179 @@ function mod:OnInitialize()
     self.opts = {
         type = 'group',
         args = {
-            altdel = {
-                name = L["Alt-click Delete"], type = 'toggle',
-                desc = L["Enable Alt-Click on inbox items to delete the mail in which they are contained."],
-                get = function() return self.db.char.altDel end,
-                set = function(args,v) self.db.char.altDel = v end,
-            },
-            ctrlret = {
-                name = L["Ctrl-click Return"], type = 'toggle',
-                desc = L["Enable Ctrl-click on inbox items to return the mail in which they are contained."],
-                get = function() return self.db.char.ctrlRet end,
-                set = function(args,v) self.db.char.ctrlRet = v end,
-            },
-            shifttake = {
-                name = L["Shift-click Take"], type = 'toggle',
-                desc = L["Enable Shift-click on inbox items to take them."],
-                get = function() return self.db.char.shiftTake end,
-                set = function(args,v) self.db.char.shiftTake = v end,
-            },
-            gui = {
-                name = L["Show Inbox GUI"], type = 'toggle',
-                desc = L["Show the Inbox Items GUI"],
-                get = function() return self.db.char.inboxUI end,
-                set = function(args,v) self.db.char.inboxUI = v self:RefreshInboxGUI() end,
-            },
-            takeStackable = {
-                name = L["Always Take Stackable Items"], type = 'toggle',
-                desc = L["Continue taking partial stacks of stackable items even if the mailbox is full."],
-                get = function() return self.db.char.takeStackable end,
-                set = function(args,v) self.db.char.takeStackable = v end,
-            },
-            reserveSlots = {
-                name = L["Keep Free Bag Slots"], type = 'range',
-                desc = L["Stop taking items when only this many bag slots are free. Items that fit on an existing stack in your bags are still taken."],
-                min = 0, max = 10, step = 1,
-                get = function() return self.db.char.reserveSlots end,
-                set = function(args,v) self.db.char.reserveSlots = v end,
-            },
-            uiStyle = {
-                name = L["Inbox Window"], type = 'select',
-                desc = L["Classic: the original list with pages. Modern: a scrolling window that groups items, with Item and Mail views and taking a specific amount."],
-                values = { legacy = L["Classic"], modern = L["Modern"] },
-                get = function() return self.db.profile.uiStyle end,
-                set = function(_, v) mod:SwitchInboxUI(v) end,
-                order = 1,
-            },
-            takeNMode = {
-                name = L["Take Amount Mode"], type = 'select',
-                desc = L["How Take... picks whole stacks for the amount entered (modern window)."],
-                values = { atLeast = L["At least"], atMost = L["At most"], nearest = L["Nearest"] },
-                get = function() return self.db.profile.takeNMode end,
-                set = function(_, v) self.db.profile.takeNMode = v end,
-                order = 2,
-            },
-            resetModernSize = {
-                name = L["Reset Window Size"], type = 'execute',
-                desc = L["Size the modern window to the mail frame again."],
-                func = function() self.db.profile.modernSize = nil mod:RefreshInboxGUI(true) end,
-                order = 3,
-            },
-            disableTooltips = {
-                name = L["Disable Tooltips"], type = 'toggle',
-                desc = L["Disable the help tooltips for the toolbar buttons."],
-                get = function() return self.db.profile.disableTooltips end,
-                set = function(args,v) self.db.profile.disableTooltips = v end,
-            },
-            scale = {
-                type = "range",
-                name = L["GUI Scale"],
-                desc = L["Set the window scale of the Inbox GUI."],
-                min = 0.3, max = 3.0, step = 0.1,
-                set = function(_,val) mod.db.profile.scale = val mod:RefreshInboxGUI(true) end,
-                get = function() return mod.db.profile.scale end,
-                order = 500,
-            },
-            pageSize = {
-                type = "range",
-                name = L["Page Size"],
-                desc = L["Maximum number of items to display per page."],
-                min = 10, max = 100, step = 1,
-                set = function(_,val) mod.db.profile.pageSize = val mod:RefreshInboxGUI(true) end,
-                get = function() return mod.db.profile.pageSize end,
-                order = 500,
-            },
-            autoPageSize = {
-                name = L["Auto Page Size"],
-                type = 'toggle',
-                desc = L["Automatically calculate page size to fit the mail frame. When disabled, uses the configured page size. Only applies when Window Size is set to Match or Max."],
-                get = function() return self.db.profile.autoPageSize end,
-                set = function(_, v) self.db.profile.autoPageSize = v mod._matchMailRows = nil mod:RefreshInboxGUI(true) end,
-                disabled = function() return self.db.profile.freePosition or self.db.profile.sizeMode == "page" end,
-                order = 2510,
-            },
-            font = {
-                type = "select",
-                dialogControl = "LSM30_Font",
-                name = L["Font"],
-                desc = L["Font used in the inbox list"],
-                values = AceGUIWidgetLSMlists.font,
-                set = function(_,key) mod.db.profile.font = key  mod:RefreshInboxGUI() end,
-                get = function() return mod.db.profile.font end,
-                order = 1000,
-            },
-            fontsize = {
-                type = "range",
-                name = L["Font size"],
-                min = 6, max = 30, step = 1,
-                set = function(_,val) mod.db.profile.fontSize = val mod:RefreshInboxGUI() end,
-                get = function() return mod.db.profile.fontSize end,
-                order = 2000,
-            },
-            sizeMode = {
-                name = L["Window Size"],
-                type = 'select',
-                desc = L["How the window height is determined. Page Size uses fixed rows. Match sets height to mail frame. Max limits height to mail frame."],
-                values = {
-                    page = L["Page Size"],
-                    match = L["Match Mail Frame"],
-                    max = L["Max Mail Frame"],
+            general = {
+                type = 'group', inline = true, order = 1,
+                name = L["General"],
+                args = {
+                    gui = {
+                        name = L["Show Inbox GUI"], type = 'toggle',
+                        desc = L["Show the Inbox Items GUI"],
+                        get = function() return self.db.char.inboxUI end,
+                        set = function(args,v) self.db.char.inboxUI = v self:RefreshInboxGUI() end,
+                        order = 1,
+                    },
+                    uiStyle = {
+                        name = L["Inbox Window"], type = 'select',
+                        desc = L["Classic: the original list with pages. Modern: a scrolling window that groups items, with Item and Mail views and taking a specific amount."],
+                        values = { legacy = L["Classic"], modern = L["Modern"] },
+                        get = function() return self.db.profile.uiStyle end,
+                        set = function(_, v) mod:SwitchInboxUI(v) end,
+                        order = 2,
+                    },
+                    takeStackable = {
+                        name = L["Always Take Stackable Items"], type = 'toggle',
+                        desc = L["Continue taking partial stacks of stackable items even if the mailbox is full."],
+                        get = function() return self.db.char.takeStackable end,
+                        set = function(args,v) self.db.char.takeStackable = v end,
+                        order = 3,
+                    },
+                    reserveSlots = {
+                        name = L["Keep Free Bag Slots"], type = 'range',
+                        desc = L["Stop taking items when only this many bag slots are free. Items that fit on an existing stack in your bags are still taken."],
+                        min = 0, max = 10, step = 1,
+                        get = function() return self.db.char.reserveSlots end,
+                        set = function(args,v) self.db.char.reserveSlots = v end,
+                        order = 4,
+                    },
+                    scale = {
+                        type = "range",
+                        name = L["GUI Scale"],
+                        desc = L["Set the window scale of the Inbox GUI."],
+                        min = 0.3, max = 3.0, step = 0.1,
+                        set = function(_,val) mod.db.profile.scale = val mod:RefreshInboxGUI(true) end,
+                        get = function() return mod.db.profile.scale end,
+                        order = 5,
+                    },
+                    freePosition = {
+                        name = L["Free Position"],
+                        type = 'toggle',
+                        desc = L["Disable automatic anchoring to the mail frame. The window will remember its position when dragged."],
+                        get = function() return self.db.profile.freePosition end,
+                        set = function(_, v)
+                            self.db.profile.freePosition = v
+                            if not v then
+                                self.db.profile.savedPos = nil
+                                self.db.profile.modernPos = nil
+                                if mod.inboxGUI then
+                                    mod.inboxGUI.moved = false
+                                    mod:RefreshInboxGUI(true)
+                                end
+                            end
+                        end,
+                        order = 6,
+                    },
+                    disableTooltips = {
+                        name = L["Disable Tooltips"], type = 'toggle',
+                        desc = L["Disable the help tooltips for the toolbar buttons."],
+                        get = function() return self.db.profile.disableTooltips end,
+                        set = function(args,v) self.db.profile.disableTooltips = v end,
+                        order = 7,
+                    },
                 },
-                get = function() return self.db.profile.sizeMode end,
-                set = function(_, v) self.db.profile.sizeMode = v mod._matchMailRows = nil mod:RefreshInboxGUI(true) end,
-                disabled = function() return self.db.profile.freePosition end,
-                order = 2500,
             },
-            freePosition = {
-                name = L["Free Position"],
-                type = 'toggle',
-                desc = L["Disable automatic anchoring to the mail frame. The window will remember its position when dragged."],
-                get = function() return self.db.profile.freePosition end,
-                set = function(_, v)
-                    self.db.profile.freePosition = v
-                    if not v then
-                        self.db.profile.savedPos = nil
-                        self.db.profile.modernPos = nil
-                        if mod.inboxGUI then
-                            mod.inboxGUI.moved = false
-                            mod:RefreshInboxGUI(true)
-                        end
-                    end
-                end,
-                order = 3000,
+            clicks = {
+                type = 'group', inline = true, order = 2,
+                name = L["Inbox Clicks"],
+                args = {
+                    shifttake = {
+                        name = L["Shift-click Take"], type = 'toggle',
+                        desc = L["Enable Shift-click on inbox items to take them."],
+                        get = function() return self.db.char.shiftTake end,
+                        set = function(args,v) self.db.char.shiftTake = v end,
+                        order = 1,
+                    },
+                    ctrlret = {
+                        name = L["Ctrl-click Return"], type = 'toggle',
+                        desc = L["Enable Ctrl-click on inbox items to return the mail in which they are contained."],
+                        get = function() return self.db.char.ctrlRet end,
+                        set = function(args,v) self.db.char.ctrlRet = v end,
+                        order = 2,
+                    },
+                    altdel = {
+                        name = L["Alt-click Delete"], type = 'toggle',
+                        desc = L["Enable Alt-Click on inbox items to delete the mail in which they are contained."],
+                        get = function() return self.db.char.altDel end,
+                        set = function(args,v) self.db.char.altDel = v end,
+                        order = 3,
+                    },
+                },
             },
-
+            modern = {
+                type = 'group', inline = true, order = 3,
+                name = L["Modern Window"],
+                args = {
+                    takeNMode = {
+                        name = L["Take Amount Mode"], type = 'select',
+                        desc = L["How Take... picks whole stacks for the amount entered (modern window)."],
+                        values = { atLeast = L["At least"], atMost = L["At most"], nearest = L["Nearest"] },
+                        get = function() return self.db.profile.takeNMode end,
+                        set = function(_, v) self.db.profile.takeNMode = v end,
+                        order = 1,
+                    },
+                    resetModernSize = {
+                        name = L["Reset Window Size"], type = 'execute',
+                        desc = L["Size the modern window to the mail frame again."],
+                        func = function() self.db.profile.modernSize = nil mod:RefreshInboxGUI(true) end,
+                        order = 2,
+                    },
+                },
+            },
+            legacy = {
+                type = 'group', inline = true, order = 4,
+                name = L["Classic Window"],
+                args = {
+                    sizeMode = {
+                        name = L["Window Size"],
+                        type = 'select',
+                        desc = L["How the window height is determined. Page Size uses fixed rows. Match sets height to mail frame. Max limits height to mail frame."],
+                        values = {
+                            page = L["Page Size"],
+                            match = L["Match Mail Frame"],
+                            max = L["Max Mail Frame"],
+                        },
+                        get = function() return self.db.profile.sizeMode end,
+                        set = function(_, v) self.db.profile.sizeMode = v mod._matchMailRows = nil mod:RefreshInboxGUI(true) end,
+                        disabled = function() return self.db.profile.freePosition end,
+                        order = 1,
+                    },
+                    autoPageSize = {
+                        name = L["Auto Page Size"],
+                        type = 'toggle',
+                        desc = L["Automatically calculate page size to fit the mail frame. When disabled, uses the configured page size. Only applies when Window Size is set to Match or Max."],
+                        get = function() return self.db.profile.autoPageSize end,
+                        set = function(_, v) self.db.profile.autoPageSize = v mod._matchMailRows = nil mod:RefreshInboxGUI(true) end,
+                        disabled = function() return self.db.profile.freePosition or self.db.profile.sizeMode == "page" end,
+                        order = 2,
+                    },
+                    pageSize = {
+                        type = "range",
+                        name = L["Page Size"],
+                        desc = L["Maximum number of items to display per page."],
+                        min = 10, max = 100, step = 1,
+                        set = function(_,val) mod.db.profile.pageSize = val mod:RefreshInboxGUI(true) end,
+                        get = function() return mod.db.profile.pageSize end,
+                        order = 3,
+                    },
+                    font = {
+                        type = "select",
+                        dialogControl = "LSM30_Font",
+                        name = L["Font"],
+                        desc = L["Font used in the inbox list"],
+                        values = AceGUIWidgetLSMlists.font,
+                        set = function(_,key) mod.db.profile.font = key  mod:RefreshInboxGUI() end,
+                        get = function() return mod.db.profile.font end,
+                        order = 4,
+                    },
+                    fontsize = {
+                        type = "range",
+                        name = L["Font size"],
+                        min = 6, max = 30, step = 1,
+                        set = function(_,val) mod.db.profile.fontSize = val mod:RefreshInboxGUI() end,
+                        get = function() return mod.db.profile.fontSize end,
+                        order = 5,
+                    },
+                },
+            },
         },
     }
 
