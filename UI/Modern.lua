@@ -111,8 +111,12 @@ local function setExpanded(g, view, value)
     end
 end
 
+-- entries per category in the current list, used to gray out empty ones
+local catCounts = {}
+
 local function buildRows()
     local rows = {}
+    wipe(catCounts)
     local view = profile().view
     local cat = profile().category
     local present, remaining = {}, {}
@@ -127,7 +131,9 @@ local function buildRows()
                 checked[e] = true
                 remaining[k] = remaining[k] - 1
             end
-            if cat == "all" or entryCategory(e) == cat then
+            local ec = entryCategory(e)
+            catCounts[ec] = (catCounts[ec] or 0) + 1
+            if cat == "all" or ec == cat then
                 children[#children + 1] = e
             end
         end
@@ -646,7 +652,7 @@ function refreshList()
     local p = profile()
     frame.viewItem:SetEnabled(p.view ~= "item")
     frame.viewMail:SetEnabled(p.view ~= "mail")
-    frame.category:SetText(CATEGORY_LABEL[p.category] or CATEGORY_LABEL.all)
+    frame.category:GenerateMenu()
     local rows = buildRows()
     frame.empty:SetShown(#rows == 0)
     scrollBox:SetDataProvider(CreateDataProvider(rows), ScrollBoxConstants.RetainScrollPosition)
@@ -700,13 +706,15 @@ local function setView(view)
     refreshList()
 end
 
-local function cycleCategory(step)
-    local cur = profile().category
-    local idx = 1
-    for i, c in ipairs(CATEGORIES) do if c == cur then idx = i end end
-    idx = (idx - 1 + step) % #CATEGORIES + 1
-    profile().category = CATEGORIES[idx]
+local function setCategory(cat)
+    profile().category = cat
     refreshList()
+end
+
+local function isCategory(cat)
+    local cur = profile().category
+    if CATEGORY_LABEL[cur] == nil then cur = "all" end
+    return cur == cat
 end
 
 local function expandAll(value)
@@ -778,10 +786,18 @@ local function createFrame()
     viewMail:SetPoint("LEFT", viewItem, "RIGHT", 2, 0)
     f.viewItem, f.viewMail = viewItem, viewMail
 
-    local category = footerButton(f, CATEGORY_LABEL.all, 100, L["Filter by category. Left-click: next, right-click: previous."], nil)
-    category:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    category:SetScript("OnClick", function(_, button) cycleCategory(button == "RightButton" and -1 or 1) end)
+    local category = CreateFrame("DropdownButton", nil, f, "WowStyle1DropdownTemplate")
+    category:SetWidth(120)
     category:SetPoint("LEFT", viewMail, "RIGHT", 8, 0)
+    category:SetupMenu(function(_, root)
+        for _, c in ipairs(CATEGORIES) do
+            local radio = root:CreateRadio(CATEGORY_LABEL[c], isCategory, setCategory, c)
+            -- keep the current choice clickable so it never looks stuck
+            if c ~= "all" and not catCounts[c] and not isCategory(c) then
+                radio:SetEnabled(false)
+            end
+        end
+    end)
     f.category = category
 
     local expand = footerButton(f, "+", 24, L["Expand all"], function() expandAll(true) end)
@@ -878,6 +894,10 @@ function Modern:Show()
         frame.search:SetText(S.filterText or "")
     end
     position()
+    if not frame:IsShown() then
+        -- start every visit to the mailbox unfiltered
+        profile().category = "all"
+    end
     frame:Show()
     refreshList()
 end
