@@ -104,7 +104,6 @@ L["Delete the mail containing this item (returned mail only)."] = true
 L["Delete this mail (returned mail only)."] = true
 L["Delete this mail? Any items still in it are lost."] = true
 L["Expand all"] = true
-L["Filter by category. Left-click: next, right-click: previous."] = true
 L["Free bag slots: %d"] = true
 L["Gear"] = true
 L["Gold"] = true
