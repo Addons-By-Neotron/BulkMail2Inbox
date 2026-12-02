@@ -229,6 +229,73 @@ local function _createButton(title, parent, onclick, anchorTo, xoffset, tooltipH
     return button
 end
 
+-- One-time callout above the "UI" button advertising the modern window
+local modernTip
+
+local function _dismissModernTip()
+    mod.db.global.modernTipSeen = true
+    if modernTip then modernTip:Hide() end
+end
+
+local function _showModernTip()
+    if mod.db.global.modernTipSeen then return end
+    local anchor = mod.buttons and mod.buttons.UI
+    if not anchor then return end
+    if not modernTip then
+        local template = (TooltipBackdropTemplateMixin and "TooltipBackdropTemplate") or (BackdropTemplateMixin and "BackdropTemplate")
+        local f = CreateFrame("Frame", nil, mod._toolbar, template)
+        f:SetSize(240, 96)
+        f:SetClampedToScreen(true)
+        f:EnableMouse(true)
+        if f.SetBackdrop and not TooltipBackdropTemplateMixin then
+            f:SetBackdrop(GameTooltip:GetBackdrop())
+            f:SetBackdropColor(GameTooltip:GetBackdropColor())
+        end
+        if f.NineSlice then
+            f.NineSlice:SetBorderColor(1, 0.82, 0)
+        elseif f.SetBackdropBorderColor then
+            f:SetBackdropBorderColor(1, 0.82, 0)
+        end
+
+        local title = f:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+        title:SetPoint("TOPLEFT", 10, -10)
+        title:SetPoint("TOPRIGHT", -10, -10)
+        title:SetJustifyH("LEFT")
+        title:SetText(L["New: Modern inbox window"])
+
+        local text = f:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+        text:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
+        text:SetPoint("TOPRIGHT", title, "BOTTOMRIGHT", 0, -4)
+        text:SetJustifyH("LEFT")
+        text:SetText(L["Items grouped and combined, take a specific amount, scrolling instead of pages. Click UI to try it; the Classic button switches back."])
+
+        local try = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        try:SetSize(80, 20)
+        try:SetPoint("BOTTOMRIGHT", f, "BOTTOM", -2, 8)
+        try:SetText(L["Try it"])
+        try:SetScript("OnClick", function()
+            _dismissModernTip()
+            mod:SwitchInboxUI("modern")
+        end)
+
+        local later = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
+        later:SetSize(80, 20)
+        later:SetPoint("BOTTOMLEFT", f, "BOTTOM", 2, 8)
+        later:SetText(L["Not now"])
+        later:SetScript("OnClick", _dismissModernTip)
+
+        f:SetScript("OnShow", function(self)
+            local h = 10 + title:GetStringHeight() + 4 + text:GetStringHeight() + 8 + 20 + 8
+            self:SetHeight(h)
+        end)
+        modernTip = f
+    end
+    modernTip:SetFrameStrata("FULLSCREEN_DIALOG")
+    modernTip:ClearAllPoints()
+    modernTip:SetPoint("BOTTOM", anchor, "TOP", 0, 8)
+    modernTip:Show()
+end
+
 local function _createOrAttachSearchBar(tooltip)
     local toolbar = mod._toolbar
     if not toolbar then
@@ -286,7 +353,7 @@ local function _createOrAttachSearchBar(tooltip)
                 L["Take Cash"], L["Take all money from the mailbox. If the search filter is used,\nmoney will only be taken from mails which the search term."])
         button = _createButton("TA", toolbar, function() takeAll() end, button, -2,
                 L["Take All"], L["Take all items from the mailbox. If the search filter is used,\nonly items matching the search term will be taken."])
-        button = _createButton("UI", toolbar, function() mod:SwitchInboxUI("modern") end, button, -2,
+        button = _createButton("UI", toolbar, function() _dismissModernTip() mod:SwitchInboxUI("modern") end, button, -2,
                 L["Modern View"], L["Switch to the modern inbox window."])
 
         mod.buttons.prev = prevButton
@@ -753,6 +820,7 @@ function mod:ShowInboxGUI()
     mod:AdjustSizeAndPosition(tooltip)
 
     tooltip:Show()
+    _showModernTip()
     if refocus then
         mod._toolbarEditBox:SetFocus(true)
         mod._toolbarEditBox:HighlightText(0,0)

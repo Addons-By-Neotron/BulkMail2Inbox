@@ -977,6 +977,8 @@ function mod:SwitchInboxUI(style)
     local wasShown = mod.inboxGUI ~= nil
     mod:HideInboxGUI()
     mod.db.profile.uiStyle = style
+    -- they've found it, no need for the first-time callout
+    if style == "modern" then mod.db.global.modernTipSeen = true end
     if wasShown then mod:ShowInboxGUI() end
 end
 
