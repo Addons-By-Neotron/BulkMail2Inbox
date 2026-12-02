@@ -29,7 +29,8 @@ local ROW_H = 22
 local INDENT = 16
 local FRAME_W = 620
 local MIN_W, MIN_H = 560, 300
-local BTN_W = 58
+local minW = MIN_W -- raised in createFrame so translated toolbar/footer/row buttons fit
+local BTN_W = 58 -- row button width; widened to fit the translated labels in createFrame
 local spinnerText = { "   ", ".  ", ".. ", "..." }
 
 local frame, scrollBox, amountFrame
@@ -722,7 +723,7 @@ local function position()
     elseif anchor and anchor:GetHeight() and anchor:GetHeight() > 0 then
         h = anchor:GetHeight() * anchor:GetEffectiveScale() / frame:GetEffectiveScale()
     end
-    frame:SetSize(math.max(w or FRAME_W, MIN_W), math.max(h or 440, MIN_H))
+    frame:SetSize(math.max(w or FRAME_W, minW), math.max(h or 440, MIN_H))
     if frame.moved then return end
     frame:ClearAllPoints()
     if p.freePosition and p.modernPos then
@@ -735,10 +736,11 @@ local function position()
     end
 end
 
+-- width is the minimum; the button grows to fit translated text
 local function footerButton(parent, text, width, tip, onClick)
     local b = CreateFrame("Button", nil, parent, "UIPanelButtonTemplate")
-    b:SetSize(width, 22)
     b:SetText(text)
+    b:SetSize(math.max(width, math.ceil(b:GetTextWidth()) + 24), 22)
     b.tip = tip
     b:SetScript("OnClick", onClick)
     b:SetScript("OnEnter", showButtonTooltip)
@@ -795,20 +797,38 @@ local function expandAll(value)
     refreshList()
 end
 
+-- widest row button label in this locale, so "Take..." / "Return" etc. fit
+local function measureRowButtons(parent)
+    local fs = parent:CreateFontString(nil, "ARTWORK", "GameFontNormalSmall")
+    local w = 0
+    for _, text in ipairs({ L["Take"], L["Take..."], L["Return"], L["Delete"] }) do
+        fs:SetText(text)
+        w = math.max(w, fs:GetStringWidth())
+    end
+    fs:Hide()
+    BTN_W = math.max(BTN_W, math.ceil(w) + 16)
+end
+
+-- dropdown width for its longest label: at least 110, at most 150 (longer text is truncated)
+local function fitDropdown(dd, labels)
+    local w = 0
+    for _, text in pairs(labels) do
+        dd.Text:SetText(text)
+        w = math.max(w, dd.Text:GetUnboundedStringWidth())
+    end
+    dd:SetWidth(math.min(150, math.max(110, math.ceil(w) + 40)))
+end
+
 local function createFrame()
     local f = CreateFrame("Frame", "BulkMailInboxFrame", UIParent, "ButtonFrameTemplate")
     ButtonFrameTemplate_HidePortrait(f)
+    measureRowButtons(f)
     f:SetFrameStrata("HIGH")
     f:SetToplevel(true)
     f:SetClampedToScreen(true)
     f:EnableMouse(true)
     f:SetMovable(true)
     f:SetResizable(true)
-    if f.SetResizeBounds then
-        f:SetResizeBounds(MIN_W, MIN_H)
-    elseif f.SetMinResize then
-        f:SetMinResize(MIN_W, MIN_H)
-    end
     f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart", f.StartMoving)
     f:SetScript("OnDragStop", function()
@@ -851,7 +871,7 @@ local function createFrame()
     f.search = search
 
     local viewMenu = CreateFrame("DropdownButton", nil, f, "WowStyle1DropdownTemplate")
-    viewMenu:SetWidth(110)
+    fitDropdown(viewMenu, VIEW_LABEL)
     viewMenu:SetPoint("LEFT", search, "RIGHT", 10, 0)
     viewMenu:SetupMenu(function(_, root)
         root:CreateTitle(L["Group by"])
@@ -876,7 +896,7 @@ local function createFrame()
     f.viewMenu = viewMenu
 
     local category = CreateFrame("DropdownButton", nil, f, "WowStyle1DropdownTemplate")
-    category:SetWidth(110)
+    fitDropdown(category, CATEGORY_LABEL)
     category:SetPoint("LEFT", viewMenu, "RIGHT", 8, 0)
     category:SetupMenu(function(_, root)
         for _, c in ipairs(CATEGORIES) do
@@ -889,6 +909,7 @@ local function createFrame()
     end)
     f.category = category
 
+    f.viewMenu, f.categoryMenu = viewMenu, category
     local expand = footerButton(f, "+", 24, L["Expand all"], function() expandAll(true) end)
     expand:SetPoint("LEFT", category, "RIGHT", 8, 0)
     local collapse = footerButton(f, "-", 24, L["Collapse all"], function() expandAll(false) end)
@@ -896,6 +917,7 @@ local function createFrame()
 
     local legacy = footerButton(f, L["Classic"], 64, L["Switch to the classic inbox list."], function() mod:SwitchInboxUI("legacy") end)
     legacy:SetPoint("TOPRIGHT", f, "TOPRIGHT", -12, -30)
+    f.expand, f.collapse, f.legacy = expand, collapse, legacy
 
     -- list
     f.Inset:ClearAllPoints()
@@ -943,6 +965,24 @@ local function createFrame()
     f.progress:SetPoint("RIGHT", f.cancel, "LEFT", -6, 0)
     f.progress:SetWidth(80)
     f.progress:SetJustifyH("LEFT")
+
+    -- Minimum width: whatever the toolbar, footer and rows need in this locale.
+    -- Gold text is measured with a large amount so it doesn't run into the buttons.
+    f.goldText:SetText(fmt("%s: %s", L["Gold"], moneyText(99999 * 10000 + 9999)))
+    local goldW = f.goldText:GetStringWidth()
+    f.goldText:SetText("")
+    local toolbarW = 16 + search:GetWidth() + 10 + viewMenu:GetWidth() + 8 + category:GetWidth()
+        + 8 + expand:GetWidth() + 2 + collapse:GetWidth() + 10 + legacy:GetWidth() + 12
+    local footerW = 14 + goldW + 8 + f.takeGold:GetWidth() + 16
+        + f.takeAll:GetWidth() + 2 + f.takeSelected:GetWidth() + 2 + f.clearSelected:GetWidth() + 10
+    -- check + icon + some name + info + three buttons + scrollbar and insets
+    local rowW = 60 + 140 + 190 + 3 * (BTN_W + 2) + 8 + 40
+    minW = math.ceil(math.max(MIN_W, toolbarW, footerW, rowW))
+    if f.SetResizeBounds then
+        f:SetResizeBounds(minW, MIN_H)
+    elseif f.SetMinResize then
+        f:SetMinResize(minW, MIN_H)
+    end
 
     -- resize grip
     local grip = CreateFrame("Button", nil, f)
