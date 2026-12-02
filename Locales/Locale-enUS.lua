@@ -137,3 +137,7 @@ L["Take..."] = true
 L["Takes %d of %d (%d stacks from %d mails)"] = true
 L["Trade Goods"] = true
 L["Working"] = true
+L["New: Modern inbox window"] = true
+L["Items grouped and combined, take a specific amount, scrolling instead of pages. Click UI to try it; the Classic button switches back."] = true
+L["Try it"] = true
+L["Not now"] = true

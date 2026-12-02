@@ -77,7 +77,10 @@ function mod:OnInitialize()
             expandedItems = {},
             modernPos = nil,
             modernSize = nil,
-        }
+        },
+        global = {
+            modernTipSeen = false,
+        },
     }, "Default")
 
     S.inboxCash = 0
