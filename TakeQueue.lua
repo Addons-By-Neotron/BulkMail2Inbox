@@ -16,12 +16,25 @@ local GetContainerNumSlots = (C_Container and C_Container.GetContainerNumSlots) 
 local GetContainerItemID = (C_Container and C_Container.GetContainerItemID) or GetContainerItemID
 local NUM_BAG_SLOTS = NUM_BAG_SLOTS or 4
 
+-- Debug trace of take runs (kept across reloads):
+-- /run BulkMailInbox.db.global.debug = true
+local function dbg(...)
+    if mod.debug or (mod.db and mod.db.global.debug) then
+        mod:Print("|cff7fbfff[take]|r", fmt(...))
+    end
+end
+ns.dbg = dbg
+-- Retail/Forever: the reagent bag(s) follow the regular bags. Not defined in
+-- classic flavors, where bag NUM_BAG_SLOTS + 1 is a bank bag.
+local LAST_BAG = NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS
+
 
 --[[----------------------------------------------------------------------------
 Bag space
 ------------------------------------------------------------------------------]]
 -- Free slots in general-purpose bags (backpack + equipped bags; profession
--- and reagent bags are not counted, so this errs on the safe side).
+-- and reagent bags are not counted, so this errs on the safe side). The
+-- reagent bag reports the general family, so it's left out by bag index.
 local function freeBagSlots()
     local free = 0
     for bag = 0, NUM_BAG_SLOTS do
@@ -35,6 +48,18 @@ end
 
 ns.freeBagSlots = freeBagSlots
 
+local function freeReagentBagSlots()
+    local free = 0
+    for bag = NUM_BAG_SLOTS + 1, LAST_BAG do
+        free = free + (GetContainerNumFreeSlots(bag) or 0)
+    end
+    return free
+end
+
+local function isCraftingReagent(itemID)
+    return itemID and LAST_BAG > NUM_BAG_SLOTS and select(17, GetItemInfo(itemID)) == true
+end
+
 local function containerStackCount(bag, slot)
     if C_Container and C_Container.GetContainerItemInfo then
         local info = C_Container.GetContainerItemInfo(bag, slot)
@@ -43,12 +68,13 @@ local function containerStackCount(bag, slot)
     return select(2, GetContainerItemInfo(bag, slot))
 end
 
--- True if count of itemID can be merged into a partial stack already in the bags.
+-- True if count of itemID can be merged into a partial stack already in the
+-- bags (reagent bag included).
 local function stackFitsInBags(itemID, count)
     if not itemID or not count then return false end
     local maxStack = select(8, GetItemInfo(itemID))
     if not maxStack or maxStack <= 1 then return false end
-    for bag = 0, NUM_BAG_SLOTS do
+    for bag = 0, LAST_BAG do
         for slot = 1, GetContainerNumSlots(bag) or 0 do
             if GetContainerItemID(bag, slot) == itemID then
                 local cnt = containerStackCount(bag, slot)
@@ -64,8 +90,10 @@ end
 local stoppedForReserve
 -- Free slots we expect after the takes issued this run. Bag contents can lag
 -- behind the mail server, so checks use min(actual, expected) to never
--- overshoot the reserve. Only shrinks during a run; reset on a fresh run.
-local expectedFree
+-- overshoot the reserve. Only counts takes that need a new slot, and is
+-- dropped again once the bags have caught up (BAG_UPDATE_DELAYED with no mail
+-- command in flight), so a wrong guess can't stop a run early.
+local expectedFree, expectedReagentFree
 
 local function effectiveFreeSlots()
     local free = freeBagSlots()
@@ -73,6 +101,40 @@ local function effectiveFreeSlots()
         free = expectedFree
     end
     return free
+end
+
+local function effectiveReagentFreeSlots()
+    local free = freeReagentBagSlots()
+    if expectedReagentFree and expectedReagentFree < free then
+        free = expectedReagentFree
+    end
+    return free
+end
+
+-- Where a take of count x itemID ends up: "stack" (merges into a partial
+-- stack), "reagent" (new slot in the reagent bag) or "bag" (new general slot).
+local function slotNeeded(itemID, count)
+    if stackFitsInBags(itemID, count) then return "stack" end
+    if isCraftingReagent(itemID) and effectiveReagentFreeSlots() > 0 then return "reagent" end
+    return "bag"
+end
+
+-- Book the slot a take uses against the expected free counts.
+local function useSlot(where, free)
+    if where == "bag" then
+        expectedFree = free - 1
+    elseif where == "reagent" then
+        expectedReagentFree = effectiveReagentFreeSlots() - 1
+    end
+end
+
+function mod:BAG_UPDATE_DELAYED()
+    if hasCommandPending and C_Mail.IsCommandPending() then return end
+    if expectedFree or expectedReagentFree then
+        dbg("bags updated: free %d (expected %s)", freeBagSlots(), tostring(expectedFree))
+    end
+    expectedFree = nil
+    expectedReagentFree = nil
 end
 
 --[[----------------------------------------------------------------------------
@@ -96,6 +158,17 @@ run at the next step. It also tells the external-action hooks in Core that
 these mail commands are our own.
 ------------------------------------------------------------------------------]]
 local MAX_ROUNDS = 10
+
+-- The last mail command sent. Like Blizzard's Open All and TSM, the next
+-- command only goes out once the server has answered this one (inbox update,
+-- MAIL_SUCCESS / CLOSE_INBOX_ITEM, or a failure): C_Mail.IsCommandPending()
+-- alone clears too early, and commands sent on top of an unanswered one get
+-- "Internal mail database error." and are dropped.
+local cmd = {}
+
+local function _clearCommand()
+    cmd.action, cmd.done, cmd.failed = nil, nil, nil
+end
 
 local queue = {}
 local qpos = 1
@@ -196,32 +269,49 @@ local function _execute(a)
     local reserve = mod.db.char.reserveSlots or 0
 
     if op == "item" then
-        if (runMode == "cash" and not a.explicit) or (S.invFull and not mod.db.char.takeStackable) then return false end
+        if (runMode == "cash" and not a.explicit) or (S.invFull and not mod.db.char.takeStackable) then
+            dbg("item %d/%d skipped: cash run or bags full (invFull=%s)", a.index, a.attachment, tostring(S.invFull))
+            return false
+        end
         local i, j = ns.resolve(a.index, a.attachment, a.sig)
-        if not i then return false end
+        if not i then
+            dbg("item %d/%d NOT FOUND (%d mails)\n  want: %s\n  have: %s", a.index, a.attachment, GetInboxNumItems(),
+                    tostring(a.sig), tostring(ns.itemSignature(a.index, a.attachment)))
+            return false
+        end
         local _, _, _, subject, _, cod = GetInboxHeaderInfo(i)
-        if _isSalePending(subject) or cod > 0 then return false end
+        if _isSalePending(subject) or cod > 0 then
+            dbg("item %d/%d skipped: sale pending or COD", i, j)
+            return false
+        end
         local itemName, itemID, _, itemCount = GetInboxItem(i, j)
-        if not itemName then return false end
-        -- Treat the bags as full once only the reserved slots are left
+        if not itemName then
+            dbg("item %d/%d skipped: attachment empty", i, j)
+            return false
+        end
+        -- Treat the bags as full once only the reserved slots are left.
+        -- Not sticky: the estimate is re-checked for every item, so the run
+        -- goes on once the bags catch up. S.invFull itself is only set by
+        -- the server's "Inventory is full" error.
         local free = effectiveFreeSlots()
-        if not S.invFull and free <= reserve then
-            S.invFull = true
+        local where = slotNeeded(itemID, itemCount)
+        local full = S.invFull or (where == "bag" and free <= reserve)
+        if not full then
+            roundProgress = true -- with full bags another round won't help
+            stoppedForReserve = nil
+        elseif not S.invFull then
             stoppedForReserve = reserve > 0
         end
-        if not S.invFull then
-            roundProgress = true -- with full bags another round won't help
-        end
-        if not S.invFull or -- inventory not full
-                (mod.db.char.takeStackable and -- or keep taking items that merge into an existing stack
-                        stackFitsInBags(itemID, itemCount)) then
+        if not full or -- room for it
+                (mod.db.char.takeStackable and where == "stack") then -- or it merges into an existing stack
+            dbg("take %d/%d (stored %d/%d) %s x%s -> %s, free %d (actual %d), reserve %d",
+                    i, j, a.index, a.attachment, GetInboxItemLink(i, j) or itemName, tostring(itemCount), where, free, freeBagSlots(), reserve)
             TakeInboxItem(i, j)
-            if not S.invFull then
-                -- may merge into an existing stack, but assume it needs a slot
-                expectedFree = free - 1
-            end
+            useSlot(where, free)
             return true
         end
+        dbg("item %d/%d skipped: bags full (free %d, actual %d, reserve %d, invFull=%s, %s)",
+                i, j, free, freeBagSlots(), reserve, tostring(S.invFull), where)
         return false
 
     elseif op == "money" then
@@ -229,13 +319,17 @@ local function _execute(a)
         if not i then return false end
         local _, _, _, subject, money = GetInboxHeaderInfo(i)
         if _isSalePending(subject) or not (money > 0) then return false end
+        dbg("money %d (stored %d)", i, a.index)
         TakeInboxMoney(i)
         roundProgress = true
         return true
 
     elseif op == "loot" then
         local i = ns.resolve(a.index, nil, a.sig, true)
-        if not i then return false end
+        if not i then
+            dbg("loot mail %d NOT FOUND or ambiguous", a.index)
+            return false
+        end
         local _, _, _, subject, money, cod, _, hasItem = GetInboxHeaderInfo(i)
         if _isSalePending(subject) or cod > 0 then return false end
         if not hasItem then
@@ -248,21 +342,33 @@ local function _execute(a)
         end
         -- loot the whole mail only if every attachment fits while still
         -- leaving the reserved bag slots free
-        local numAttachments = 0
+        local bagSlots, reagentSlots = 0, 0
         for j = 1, ATTACHMENTS_MAX_RECEIVE do
-            if GetInboxItem(i, j) then numAttachments = numAttachments + 1 end
+            local name, itemID, _, count = GetInboxItem(i, j)
+            if name then
+                local where = slotNeeded(itemID, count)
+                if where == "bag" then
+                    bagSlots = bagSlots + 1
+                elseif where == "reagent" then
+                    reagentSlots = reagentSlots + 1
+                end
+            end
         end
-        local freeAfterLoot = effectiveFreeSlots() - numAttachments
-        if S.invFull or freeAfterLoot < reserve then
+        local freeAfterLoot = effectiveFreeSlots() - bagSlots
+        if S.invFull or freeAfterLoot < reserve or reagentSlots > effectiveReagentFreeSlots() then
+            dbg("loot mail %d split up: needs %d bag/%d reagent slot(s), free %d", i, bagSlots, reagentSlots, effectiveFreeSlots())
             _expandLoot(i)
             return false
         end
+        dbg("loot mail %d (stored %d): %d bag/%d reagent slot(s), free %d", i, a.index, bagSlots, reagentSlots, effectiveFreeSlots())
         AutoLootMailItem(i)
-        expectedFree = freeAfterLoot
+        if bagSlots > 0 then expectedFree = freeAfterLoot end
+        if reagentSlots > 0 then expectedReagentFree = effectiveReagentFreeSlots() - reagentSlots end
         if money > 0 then
             TakeInboxMoney(i)
         end
         roundProgress = true
+        stoppedForReserve = nil
         return true
 
     elseif op == "delete" or op == "return" then
@@ -286,6 +392,9 @@ local function _execute(a)
 end
 
 local function _start(mode)
+    local shown, total = GetInboxNumItems()
+    dbg("start %s run: %d action(s), %d/%d mails shown, free %d, reserve %d",
+            mode, #queue, shown, total or shown, freeBagSlots(), mod.db.char.reserveSlots or 0)
     runMode = mode
     round = 1
     roundProgress = false
@@ -305,6 +414,8 @@ local function _resetRun()
     S.invFull = false
     stoppedForReserve = nil
     expectedFree = nil
+    expectedReagentFree = nil
+    _clearCommand()
 end
 
 local function _nextRound()
@@ -312,6 +423,7 @@ local function _nextRound()
     if not S.takeAllInProgress then return end
     round = round + 1
     roundProgress = false
+    dbg("round %d", round)
     -- keep explicit actions added while the rescan was pending
     local keep = {}
     for i = qpos, #queue do keep[#keep + 1] = queue[i] end
@@ -325,6 +437,8 @@ local function _nextRound()
 end
 
 local function _finish()
+    _clearCommand()
+    dbg("run done: %d action(s) queued, invFull=%s, free %d", #queue, tostring(S.invFull), freeBagSlots())
     wipe(queue)
     qpos = 1
     S.takeAllInProgress = false
@@ -338,9 +452,26 @@ end
 
 -- Queue explicit actions. If a run is going, they join it (the not yet run
 -- part of the queue is re-sorted); otherwise a new "list" run starts.
+-- A live run always has a timer pending (next action or next round). A run
+-- that lost its timers (e.g. an error mid-run) would otherwise swallow every
+-- action queued into it.
+local function _runAlive()
+    if not S.takeAllInProgress then return false end
+    local timers = mod.timers or {}
+    for _, name in ipairs({ 'BMI_TakeNextItem', 'BMI_takeAll' }) do
+        if timers[name] and mod:TimeLeft(timers[name]) > 0 then return true end
+    end
+    return false
+end
+
 local function _enqueue(actions)
+    dbg("enqueue %d action(s), run in progress=%s, alive=%s", #actions, tostring(S.takeAllInProgress), tostring(_runAlive()))
     if #actions == 0 then return end
     for _, a in ipairs(actions) do a.explicit = true end
+    if S.takeAllInProgress and not _runAlive() then
+        dbg("previous run was stuck, starting a new one")
+        S.takeAllInProgress = false
+    end
     if S.takeAllInProgress then
         local pending = {}
         for i = qpos, #queue do pending[#pending + 1] = queue[i] end
@@ -404,37 +535,76 @@ ns.takeAll = takeAll
 ns.takeEntries = takeEntries
 ns.mailAction = mailAction
 
-local POLL_INTERVAL = 0.05    -- 50ms between polls
-local FALLBACK_DELAY = 0.15  -- fixed delay when C_Mail.IsCommandPending unavailable
-local POLL_TIMEOUT = 5.0     -- safety timeout to avoid getting stuck
+local POLL_INTERVAL = 0.05   -- 50ms between polls
+local POLL_TIMEOUT = 2.0     -- go on if the server never answers
+local RETRY_DELAY = 0.5      -- back off after the server rejected a command
+local MAX_RETRIES = 3
 
 local pollStartTime = 0
 
+-- Mail events from Core. A failure marks the last command for a retry.
+function ns.onMailEvent(event, msg)
+    if not S.takeAllInProgress or not cmd.action then return end
+    if event == "MAIL_FAILED" or (event == "UI_ERROR_MESSAGE" and msg == ERR_MAIL_DATABASE_ERROR) then
+        if not cmd.failed then
+            cmd.failed = true
+            dbg("%s failed (%s)", cmd.action.op, event == "MAIL_FAILED" and event or tostring(msg))
+        end
+    elseif event ~= "UI_ERROR_MESSAGE" then
+        cmd.done = true
+    end
+end
+
 function mod:PollAndTakeNext()
     if not S.takeAllInProgress then return end
-    if hasCommandPending and C_Mail.IsCommandPending() then
+    local pending = hasCommandPending and C_Mail.IsCommandPending()
+    local answered = not cmd.action or cmd.done or cmd.failed
+    if pending or not answered then
         if (GetTime() - pollStartTime) < POLL_TIMEOUT then
             self:SmartScheduleTimer('BMI_TakeNextItem', true, "PollAndTakeNext", POLL_INTERVAL)
             return
         end
-        -- Timed out waiting for server, proceed anyway
+        dbg("no answer from the mail server after %.1fs (pending=%s), going on", POLL_TIMEOUT, tostring(pending))
     end
+    local a = cmd.action
+    if a and cmd.failed then
+        _clearCommand()
+        a.retries = (a.retries or 0) + 1
+        if a.retries <= MAX_RETRIES then
+            dbg("retry %d of %s %s/%s", a.retries, a.op, tostring(a.index), tostring(a.attachment))
+            table.insert(queue, qpos, a)
+            return self:SmartScheduleTimer('BMI_TakeNextItem', true, "TakeNextItemFromMailbox", RETRY_DELAY)
+        end
+        dbg("giving up on %s %s/%s", a.op, tostring(a.index), tostring(a.attachment))
+    end
+    _clearCommand()
     self:TakeNextItemFromMailbox()
 end
 
 function mod:ScheduleNextMailAction()
     pollStartTime = GetTime()
-    if hasCommandPending then
-        self:SmartScheduleTimer('BMI_TakeNextItem', true, "PollAndTakeNext", POLL_INTERVAL)
-    else
-        self:SmartScheduleTimer('BMI_TakeNextItem', true, "TakeNextItemFromMailbox", FALLBACK_DELAY)
-    end
+    self:SmartScheduleTimer('BMI_TakeNextItem', true, "PollAndTakeNext", POLL_INTERVAL)
 end
 
 
+local _takeNext
+
 function mod:TakeNextItemFromMailbox()
+    -- an error must end the run, not leave it flagged as running with no timer
+    local ok, err = pcall(_takeNext, self)
+    if not ok then
+        dbg("run aborted by error: %s", tostring(err))
+        _finish()
+        geterrorhandler()(err)
+    end
+end
+
+function _takeNext(self)
     ns.updateSpinner()
     if not S.takeAllInProgress then
+        if #queue > 0 then
+            dbg("run cancelled at action %d of %d", qpos, #queue)
+        end
         wipe(queue)
         qpos = 1
         return
@@ -444,7 +614,7 @@ function mod:TakeNextItemFromMailbox()
         local a = queue[qpos]
         qpos = qpos + 1
         if _execute(a) then
-            -- Since we did something, we'll add a delay to prevent erroring out
+            cmd.action, cmd.done, cmd.failed = a, false, false
             self:SmartScheduleTimer('BMI_RefreshInboxGUI', false, "RefreshInboxGUI", 2.0)
             self:ScheduleNextMailAction()
             S.fetchCount = S.fetchCount + 1

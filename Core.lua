@@ -303,6 +303,10 @@ function mod:OnEnable()
     self:RegisterEvent('MAIL_CLOSED')
     self:RegisterEvent('PLAYER_ENTERING_WORLD')
     self:RegisterEvent('UI_ERROR_MESSAGE')
+    self:RegisterEvent('BAG_UPDATE_DELAYED')
+    self:RegisterEvent('MAIL_SUCCESS', 'OnMailCommandEvent')
+    self:RegisterEvent('MAIL_FAILED', 'OnMailCommandEvent')
+    self:RegisterEvent('CLOSE_INBOX_ITEM', 'OnMailCommandEvent')
     self:RegisterEvent('MAIL_INBOX_UPDATE')
     if not _G.GetContainerItemInfo then
         self:RegisterEvent('PLAYER_INTERACTION_MANAGER_FRAME_HIDE')
@@ -419,6 +423,8 @@ function mod:OnOpenMailFrameChanged()
 end
 
 function mod:UI_ERROR_MESSAGE(event, type, msg)  -- prevent infinite loop when inventory is full
+    if S.takeAllInProgress and ns.dbg then ns.dbg("error: %s", tostring(msg)) end
+    if ns.onMailEvent then ns.onMailEvent("UI_ERROR_MESSAGE", msg) end
     if msg == ERR_INV_FULL then
         S.invFull = true
     end
@@ -453,7 +459,12 @@ function mod:SmartScheduleTimer(name, override, method, timeout, ...)
     end
 end
 
+function mod:OnMailCommandEvent(event)
+    if ns.onMailEvent then ns.onMailEvent(event) end
+end
+
 function mod:MAIL_INBOX_UPDATE()
+    if ns.onMailEvent then ns.onMailEvent("MAIL_INBOX_UPDATE") end
     if S.takeAllInProgress then return end
 
     -- Auto-show the GUI if mail with items/gold arrived while suppressed

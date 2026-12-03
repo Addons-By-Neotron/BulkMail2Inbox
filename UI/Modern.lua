@@ -1032,6 +1032,7 @@ function Modern:Show()
 end
 
 function Modern:Hide()
+    if S.takeAllInProgress and ns.dbg then ns.dbg("run stopped: inbox window hidden") end
     mod:SmartCancelTimer('BMI_takeAll')
     mod:SmartCancelTimer('BMI_TakeNextItem')
     mod:SmartCancelTimer('BMI_RefreshInboxGUI')
