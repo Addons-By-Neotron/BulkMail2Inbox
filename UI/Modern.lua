@@ -190,9 +190,47 @@ local function takeable(list)
     return out
 end
 
+-- COD mails are only taken after the player confirms paying for them.
+StaticPopupDialogs["BULKMAILINBOX_CONFIRM_COD"] = {
+    text = L["Pay %s cash on delivery for %s?"],
+    button1 = ACCEPT,
+    button2 = CANCEL,
+    OnAccept = function(_, data) if data then ns.takeEntries(data, true) end end,
+    timeout = 0,
+    whileDead = true,
+    hideOnEscape = true,
+    showAlert = true,
+    preferredIndex = 3,
+}
+
+-- Total COD of the distinct mails in list, and how many mails that is.
+local function codTotal(list)
+    local total, mails, seen = 0, 0, {}
+    for _, e in ipairs(list) do
+        if isCOD(e) and not seen[e.index] then
+            seen[e.index] = true
+            total = total + e.cod
+            mails = mails + 1
+        end
+    end
+    return total, mails
+end
+
 local function takeEntries(list)
-    list = takeable(list)
-    if #list > 0 then ns.takeEntries(list) end
+    local cod = {}
+    local plain = takeable(list)
+    for _, e in ipairs(list) do
+        if isCOD(e) then cod[#cod + 1] = e end
+    end
+    if #plain > 0 then ns.takeEntries(plain) end
+    if #cod > 0 then
+        local total, mails = codTotal(cod)
+        if total > GetMoney() then
+            mod:Print(fmt(L["Not enough gold to pay the cash on delivery (%s)."], GetCoinTextureString(total)))
+            return
+        end
+        StaticPopup_Show("BULKMAILINBOX_CONFIRM_COD", GetCoinTextureString(total), count(mails, "mail"), cod)
+    end
 end
 
 local function takeSelected()
@@ -596,8 +634,7 @@ local function initRow(row, data)
         else
             row.info:SetText(fmt("x%s  %s  %s", tostring(e.qty or 1), e.sender or "", daysText(e.daysLeft)) .. cod)
         end
-        local canTake = not isCOD(e)
-        setButton(row, 1, L["Take"], canTake, canTake and L["Take this item."] or L["Cash on delivery mail: open it in the mailbox to pay and take it."],
+        setButton(row, 1, L["Take"], true, isCOD(e) and fmt(L["Cash on delivery: you will be asked to confirm paying %s."], GetCoinTextureString(e.cod)) or L["Take this item."],
                 function() takeEntries({ e }) end)
         if data.view == "mail" then
             setButton(row, 2)
@@ -625,8 +662,7 @@ local function initRow(row, data)
         row.icon:SetTexture(icon)
         row.name:SetText(fmt("%s  %s", color(g.sender or "", "ffd200"), g.label or ""))
         row.info:SetText(mailInfo(g))
-        local canTake = not g.hasCOD
-        setButton(row, 1, L["Take"], canTake, canTake and L["Take everything in this mail."] or L["Cash on delivery mail: open it in the mailbox to pay and take it."],
+        setButton(row, 1, L["Take"], true, g.hasCOD and fmt(L["Cash on delivery: you will be asked to confirm paying %s."], GetCoinTextureString((codTotal(g.children)))) or L["Take everything in this mail."],
                 function() takeEntries(g.children) end)
         setButton(row, 2, L["Return"], g.returnable, L["Return this mail to its sender."],
                 function() returnMail(first) end)
@@ -639,8 +675,7 @@ local function initRow(row, data)
         row.icon:SetTexture(g.texture)
         row.name:SetText(color(g.label ~= "" and g.label or UNKNOWN, "ffd200"))
         row.info:SetText(senderInfo(g))
-        local list = takeable(data.children)
-        setButton(row, 1, L["Take"], #list > 0, L["Take everything from this sender."],
+        setButton(row, 1, L["Take"], #data.children > 0, L["Take everything from this sender."],
                 function() takeEntries(data.children) end)
         setButton(row, 2)
         setButton(row, 3)
@@ -652,7 +687,7 @@ local function initRow(row, data)
     row.name:SetText(g.isMoney and L["Gold"] or (g.link or g.label or ""))
     row.info:SetText(groupInfo(g, data.children))
     local list = takeable(data.children)
-    setButton(row, 1, L["Take"], #list > 0, g.isMoney and L["Take all gold in this list."] or L["Take all of this item."],
+    setButton(row, 1, L["Take"], #data.children > 0, g.isMoney and L["Take all gold in this list."] or L["Take all of this item."],
             function() takeEntries(data.children) end)
     if g.isMoney then
         setButton(row, 2)

@@ -209,9 +209,12 @@ local function _queueMoney(i, check)
 end
 
 -- Scan the inbox into the queue for a take all / take cash run.
+local skippedCOD = 0
+
 local function scanInbox(cash)
     wipe(queue)
     qpos = 1
+    skippedCOD = 0
     -- bags full and partial stacks not wanted: only money is left to take
     cash = cash or (S.invFull and not mod.db.char.takeStackable)
     local filtered = S.filterText and S.filterText ~= ""
@@ -223,6 +226,9 @@ local function scanInbox(cash)
             a.emptyOnly = true
             queue[#queue + 1] = a
         elseif not _isSalePending(subject) then
+            if hasItem and not cash and cod > 0 then
+                skippedCOD = skippedCOD + 1
+            end
             if hasItem and not cash and not filtered and cod == 0 then
                 -- whole mail at once; split up at run time if it doesn't fit
                 queue[#queue + 1] = _newAction("loot", i)
@@ -280,8 +286,14 @@ local function _execute(a)
             return false
         end
         local _, _, _, subject, _, cod = GetInboxHeaderInfo(i)
-        if _isSalePending(subject) or cod > 0 then
-            dbg("item %d/%d skipped: sale pending or COD", i, j)
+        if _isSalePending(subject) then
+            dbg("item %d/%d skipped: sale pending", i, j)
+            return false
+        end
+        -- COD is only paid for actions the player confirmed, and never more
+        -- than the amount they confirmed
+        if cod > 0 and not (a.codLimit and cod <= a.codLimit and cod <= GetMoney()) then
+            dbg("item %d/%d skipped: COD %d (confirmed %s)", i, j, cod, tostring(a.codLimit))
             return false
         end
         local itemName, itemID, _, itemCount = GetInboxItem(i, j)
@@ -438,6 +450,10 @@ end
 
 local function _finish()
     _clearCommand()
+    if runMode == "all" and skippedCOD > 0 then
+        mod:Print(fmt(L["Skipped %d cash on delivery mail(s). Select them and use Take Selected to pay."], skippedCOD))
+    end
+    skippedCOD = 0
     dbg("run done: %d action(s) queued, invFull=%s, free %d", #queue, tostring(S.invFull), freeBagSlots())
     wipe(queue)
     qpos = 1
@@ -482,6 +498,7 @@ local function _enqueue(actions)
         return
     end
     _resetRun()
+    skippedCOD = 0
     wipe(queue)
     for _, a in ipairs(actions) do queue[#queue + 1] = a end
     table.sort(queue, _byMailOrder)
@@ -489,13 +506,18 @@ local function _enqueue(actions)
 end
 
 -- Take explicit entries (inbox cache entries, money or item).
-local function takeEntries(entries)
+-- payCOD: the player confirmed paying the COD of these entries.
+local function takeEntries(entries, payCOD)
     local actions = {}
     for _, e in ipairs(entries) do
         if e.money then
             actions[#actions + 1] = _newAction("money", e.index, 0, e.sig)
         elseif e.attachment then
-            actions[#actions + 1] = _newAction("item", e.index, e.attachment, e.sig)
+            local a = _newAction("item", e.index, e.attachment, e.sig)
+            if payCOD and e.cod and not issecretvalue(e.cod) and e.cod > 0 then
+                a.codLimit = e.cod
+            end
+            actions[#actions + 1] = a
         end
     end
     _enqueue(actions)
