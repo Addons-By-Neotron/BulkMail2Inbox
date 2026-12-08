@@ -44,24 +44,30 @@ Local Processing
 -- Build a table with info about all items and money in the Inbox
 local _sortNameCache = {}
 local function _sortInboxFunc(itemA,itemB)
-    local sf = sortFields[BulkMailInbox.db.char.sortField]
-    if itemA and itemB then
-        local a, b = itemA[sf], itemB[sf]
-        if sf == 'itemLink' then
-            a = a and _sortNameCache[a] or a
-            b = b and _sortNameCache[b] or b
-        elseif sf == 'qty' then
-            a = a or itemA["money"]
-            b = b or itemB["money"]
-        end
-        a = type(a) == "nil" and 0 or type(a) == "boolean" and tostring(a) or a
-        b = type(b) == "nil" and 0 or type(b) == "boolean" and tostring(b) or b
-        if mod.db.char.sortReversed then
-            if a > b then return true end
-        else
-            if a < b then return true end
-        end
+    if not (itemA and itemB) then return false end
+    local sf = sortFields[BulkMailInbox.db.char.sortField] or 'itemLink'
+    local a, b = itemA[sf], itemB[sf]
+    if sf == 'itemLink' then
+        a = a and _sortNameCache[a] or a
+        b = b and _sortNameCache[b] or b
+    elseif sf == 'qty' then
+        a = a or itemA["money"]
+        b = b or itemB["money"]
     end
+    a = type(a) == "nil" and 0 or type(a) == "boolean" and tostring(a) or a
+    b = type(b) == "nil" and 0 or type(b) == "boolean" and tostring(b) or b
+    -- A field can be nil on one entry and a string on another (e.g. the link
+    -- of an item the client hasn't cached yet): comparing number with string
+    -- throws, and that error aborts MAIL_SHOW before the window is shown.
+    if type(a) ~= type(b) then a, b = tostring(a), tostring(b) end
+    if a ~= b then
+        if mod.db.char.sortReversed then return a > b end
+        return a < b
+    end
+    -- tie-break so the order is strict and stable between rebuilds
+    local ia, ib = itemA.index or 0, itemB.index or 0
+    if ia ~= ib then return ia < ib end
+    return (itemA.attachment or 0) < (itemB.attachment or 0)
 end
 
 -- These are the patterns that indicate that the item was received from the AH

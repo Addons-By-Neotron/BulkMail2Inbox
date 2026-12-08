@@ -334,6 +334,18 @@ end
 ------------------------------------------------------------------------------
 -- Events
 ------------------------------------------------------------------------------
+-- Whether any mail holds gold or items, read from the mail headers. Not from
+-- inboxCache: that is narrowed by the search filter (which survives closing the
+-- mailbox) and skips items whose info isn't loaded yet, so an empty cache would
+-- keep the window suppressed for the whole visit.
+local function inboxHasLoot()
+    for i = 1, GetInboxNumItems() do
+        local money, _, _, hasItem = select(5, GetInboxHeaderInfo(i))
+        if (money and money ~= 0) or hasItem then return true end
+    end
+    return false
+end
+
 function mod:MAIL_SHOW()
     S.ibIndex = GetInboxNumItems()
     -- Allow TSM frame detection to re-scan (TSM may create its frame lazily)
@@ -358,7 +370,7 @@ function mod:MAIL_SHOW()
 
     -- Don't show the GUI on initial open if there are no items or gold
     ns.inboxCacheBuild()
-    mod._suppressEmptyShow = not inboxCache or not next(inboxCache)
+    mod._suppressEmptyShow = not inboxHasLoot()
     if not mod._suppressEmptyShow then
         self:ShowInboxGUI()
     end
@@ -470,7 +482,7 @@ function mod:MAIL_INBOX_UPDATE()
     -- Auto-show the GUI if mail with items/gold arrived while suppressed
     if mod._suppressEmptyShow then
         ns.inboxCacheBuild()
-        if inboxCache and next(inboxCache) then
+        if inboxHasLoot() then
             mod._suppressEmptyShow = nil
             if not mod.inboxGUI then
                 local mf = MagicUtil:GetMailFrame()
