@@ -706,6 +706,7 @@ local function updateFooter()
     local f = frame
     f.goldText:SetText(fmt("%s: %s", L["Gold"], moneyText(S.inboxCash or 0)))
     if (S.inboxCash or 0) > 0 then f.takeGold:Enable() else f.takeGold:Disable() end
+    if (S.numExpiredMails or 0) > 0 then f.takeExpired:Enable() else f.takeExpired:Disable() end
     if next(selected) then
         f.takeSelected:Enable()
         f.clearSelected:Enable()
@@ -979,6 +980,8 @@ local function createFrame()
     f.goldText:SetPoint("BOTTOMLEFT", f, "BOTTOMLEFT", 14, 36)
     f.takeGold = footerButton(f, L["Take Gold"], 90, L["Take all money from the mailbox. If the search filter is used,\nmoney will only be taken from mails which the search term."], function() ns.takeAll(true) end)
     f.takeGold:SetPoint("LEFT", f.goldText, "RIGHT", 8, 0)
+    f.takeExpired = footerButton(f, L["Take Expired"], 100, L["Take all items from expired and cancelled auctions."], function() ns.takeExpired() end)
+    f.takeExpired:SetPoint("LEFT", f.takeGold, "RIGHT", 2, 0)
 
     f.clearSelected = footerButton(f, L["Clear"], 64, L["Clear the list of selected items."], function() wipe(selected) wipe(checked) refreshList() end)
     f.clearSelected:SetPoint("BOTTOMRIGHT", f, "BOTTOMRIGHT", -10, 30)
@@ -1008,7 +1011,7 @@ local function createFrame()
     f.goldText:SetText("")
     local toolbarW = 16 + search:GetWidth() + 10 + viewMenu:GetWidth() + 8 + category:GetWidth()
         + 8 + expand:GetWidth() + 2 + collapse:GetWidth() + 10 + legacy:GetWidth() + 12
-    local footerW = 14 + goldW + 8 + f.takeGold:GetWidth() + 16
+    local footerW = 14 + goldW + 8 + f.takeGold:GetWidth() + 2 + f.takeExpired:GetWidth() + 16
         + f.takeAll:GetWidth() + 2 + f.takeSelected:GetWidth() + 2 + f.clearSelected:GetWidth() + 10
     -- check + icon + some name + info + three buttons + scrollbar and insets
     local rowW = 60 + 140 + 190 + 3 * (BTN_W + 2) + 8 + 40

@@ -212,7 +212,8 @@ end
 -- Scan the inbox into the queue for a take all / take cash run.
 local skippedCOD = 0
 
-local function scanInbox(cash)
+-- expired: only expired / cancelled auction mail.
+local function scanInbox(cash, expired)
     wipe(queue)
     qpos = 1
     skippedCOD = 0
@@ -222,7 +223,9 @@ local function scanInbox(cash)
     for i = GetInboxNumItems(), 1, -1 do
         local _, _, sender, subject, money, cod, _, hasItem = GetInboxHeaderInfo(i)
         if subject then prevSubject = subject else subject = prevSubject end
-        if _isPostmaster(sender) and money == 0 and not hasItem then
+        if expired and not ns.isAuctionReturn(subject) then
+            -- not an auction return: leave it
+        elseif _isPostmaster(sender) and money == 0 and not hasItem then
             local a = _newAction("delete", i)
             a.emptyOnly = true
             queue[#queue + 1] = a
@@ -441,7 +444,7 @@ local function _nextRound()
     local keep = {}
     for i = qpos, #queue do keep[#keep + 1] = queue[i] end
     inboxCacheBuild()
-    scanInbox(runMode == "cash")
+    scanInbox(runMode == "cash", runMode == "expired")
     if #keep > 0 then
         for _, a in ipairs(keep) do queue[#queue + 1] = a end
         table.sort(queue, _byMailOrder)
@@ -541,6 +544,15 @@ local function takeAll(cash, mark)
     scanInbox(cash)
     _start(cash and "cash" or "all")
 end
+
+-- Take everything from expired / cancelled auction mail.
+local function takeExpired()
+    _resetRun()
+    inboxCacheBuild()
+    scanInbox(false, true)
+    _start("expired")
+end
+ns.takeExpired = takeExpired
 
 -- Queue whole-mail actions ("return" / "delete") for the given cache entries.
 local function mailAction(op, entries)

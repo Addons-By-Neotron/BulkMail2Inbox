@@ -351,6 +351,8 @@ local function _createOrAttachSearchBar(tooltip)
                 L["Take Selected"], L["Take all selected items from the mailbox."])
         button = _createButton("TC", toolbar, function() takeAll(true) end, button, -2,
                 L["Take Cash"], L["Take all money from the mailbox. If the search filter is used,\nmoney will only be taken from mails which the search term."])
+        button = _createButton("TE", toolbar, function() ns.takeExpired() end, button, -2,
+                L["Take Expired"], L["Take all items from expired and cancelled auctions."])
         button = _createButton("TA", toolbar, function() takeAll() end, button, -2,
                 L["Take All"], L["Take all items from the mailbox. If the search filter is used,\nonly items matching the search term will be taken."])
         button = _createButton("UI", toolbar, function() _dismissModernTip() mod:SwitchInboxUI("modern") end, button, -2,
@@ -577,6 +579,11 @@ local function _updateButtonStates(tooltip)
     else
         mod.buttons.TC:Disable()
     end
+    if (S.numExpiredMails or 0) > 0 then
+        mod.buttons.TE:Enable()
+    else
+        mod.buttons.TE:Disable()
+    end
 
     mod.cells.takeSelected = _addColspanCell(tooltip, color(L["Take Selected"], markColor), 2, hasMarked and function() takeAll(false, true) end, nil, mod.cells.takeSelected)
     mod.cells.clearSelected = _addColspanCell(tooltip, color(L["Clear Selected"], markColor), 2, hasMarked and function() wipe(markTable) self:RefreshInboxGUI() end, nil, mod.cells.clearSelected)
@@ -777,6 +784,8 @@ function mod:ShowInboxGUI()
 
     _addColspanCell(tooltip, color(L["Take All"], "ffd200"), 7, function() takeAll() end)
     _addColspanCell(tooltip, color(L["Take Cash"], S.inboxCash > 0 and "ffd200" or "7f7f7f"), 7, S.inboxCash > 0 and function() takeAll(true) end)
+    local hasExpired = (S.numExpiredMails or 0) > 0
+    _addColspanCell(tooltip, color(L["Take Expired"], hasExpired and "ffd200" or "7f7f7f"), 7, hasExpired and function() ns.takeExpired() end)
     _updateButtonStates(tooltip)
     _addColspanCell(tooltip, color(L["Close"], "ffd200"), 7, mod.HideInboxGUI, mod)
 

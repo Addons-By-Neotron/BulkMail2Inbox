@@ -78,6 +78,30 @@ local AHReceivedPatterns = {
     (gsub(AUCTION_WON_MAIL_SUBJECT, "%%s", ".*"))
 }
 
+-- Expired and cancelled auctions: unsold items the AH sends back. Built from
+-- Blizzard's localized subject strings, so it works in every locale.
+local function _subjectPattern(fmtStr)
+    if not fmtStr then return nil end
+    local pre, post = fmtStr:match("^(.-)%%s(.*)$")
+    if not pre then return nil end
+    local function esc(t) return (t:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0")) end
+    return "^" .. esc(pre) .. ".*" .. esc(post) .. "$"
+end
+
+local AHReturnPatterns = {}
+for _, fmtStr in ipairs({ AUCTION_EXPIRED_MAIL_SUBJECT, AUCTION_REMOVED_MAIL_SUBJECT }) do
+    local p = _subjectPattern(fmtStr)
+    if p then AHReturnPatterns[#AHReturnPatterns + 1] = p end
+end
+
+local function isAuctionReturn(subject)
+    if type(subject) ~= "string" or issecretvalue(subject) then return false end
+    for _, pattern in ipairs(AHReturnPatterns) do
+        if subject:find(pattern) then return true end
+    end
+    return false
+end
+
 local function _isAHSentMail(subject)
     if subject then
         for key,pattern in ipairs(AHReceivedPatterns) do
@@ -161,12 +185,15 @@ local function inboxCacheBuild()
     -- Entries are not recycled: the modern UI and queued actions may still hold
     -- references to the previous ones (they resolve by signature).
     wipe(inboxCache)
-    S.inboxCash, S.numInboxItems = 0, 0
+    S.inboxCash, S.numInboxItems, S.numExpiredMails = 0, 0, 0
     local shown, total = GetInboxNumItems()
     S.numMailsShown, S.numMailsTotal = shown or 0, total or shown or 0
     for i = 1, GetInboxNumItems() do
         local _, _, sender, subject, money, cod, daysLeft, numItems, _, wasReturned, _, canReply, isGM = GetInboxHeaderInfo(i)
         local mailSig = mailSignature(i)
+        if numItems and cod == 0 and isAuctionReturn(subject) then
+            S.numExpiredMails = S.numExpiredMails + 1
+        end
         local canReturnMail = not wasReturned
         if isGM or not canReply or _isAHSentMail(subject) then
             canReturnMail = false
@@ -446,6 +473,7 @@ end
 
 ns.inboxCacheBuild = inboxCacheBuild
 ns.matchesFilter = _matchesFilter
+ns.isAuctionReturn = isAuctionReturn
 ns.buildGroups = buildGroups
 ns.mailSignature = mailSignature
 ns.itemSignature = itemSignature
