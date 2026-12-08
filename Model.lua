@@ -82,11 +82,20 @@ local function _isAHSentMail(subject)
     end
 end
 
-local function _matchesFilter(text)
+-- True if the search text is empty or found in any of the given texts
+-- (item name, mail subject, sender), so e.g. "expired" finds expired auctions.
+local function _matchesFilter(...)
     if not S.filterText or S.filterText:len() == 0 then
         return true
     end
-    return text:lower():find(S.filterText, 1, true) ~= nil
+    for i = 1, select("#", ...) do
+        local text = select(i, ...)
+        if type(text) == "string" and not issecretvalue(text)
+                and text:lower():find(S.filterText, 1, true) then
+            return true
+        end
+    end
+    return false
 end
 
 --[[----------------------------------------------------------------------------
@@ -159,7 +168,7 @@ local function inboxCacheBuild()
         if money > 0 then
             local _, itemName = GetInboxInvoiceInfo(i)
             local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
-            if _matchesFilter(title) then
+            if _matchesFilter(title, subject, sender) then
                 -- Contributed by Scott Centoni
                 table.insert(inboxCache, newHash(
                         'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', canReturnMail, 'cod', cod,
@@ -177,7 +186,7 @@ local function inboxCacheBuild()
             end
             for j=1, ATTACHMENTS_MAX_RECEIVE do
                 local itemName, itemID, itemTexture, itemCount = GetInboxItem(i, j)
-                if itemName and _matchesFilter(itemName) then
+                if itemName and _matchesFilter(itemName, subject, sender) then
                     table.insert(inboxCache, newHash(
                             'index', i, 'attachment', j, 'sender', sender, 'bmid', daysLeft..subject..j, 'returnable', canReturnItem, 'cod', cod,
                             'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture,

@@ -203,7 +203,8 @@ end
 local function _queueMoney(i, check)
     local _, itemName = GetInboxInvoiceInfo(i)
     local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
-    if not check or _matchesFilter(title) then
+    local _, _, sender, subject = GetInboxHeaderInfo(i)
+    if not check or _matchesFilter(title, subject, sender) then
         queue[#queue + 1] = _newAction("money", i, 0)
     end
 end
@@ -239,7 +240,7 @@ local function scanInbox(cash)
                 if hasItem and not cash and cod == 0 then
                     for j = 1, ATTACHMENTS_MAX_RECEIVE do
                         local name = GetInboxItem(i, j)
-                        if name and _matchesFilter(name) then
+                        if name and _matchesFilter(name, subject, sender) then
                             queue[#queue + 1] = _newAction("item", i, j)
                         end
                     end
