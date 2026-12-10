@@ -530,7 +530,7 @@ end
 -- Legacy entry point: take everything (filtered), only cash, or the selection.
 local function takeAll(cash, mark)
     if mark then
-        -- resolve the selection from the current cache (bmid keys drift with daysLeft)
+        -- resolve the selection from the current cache
         local entries = {}
         for _, entry in ipairs(inboxCache) do
             if markTable[entry.bmid] then

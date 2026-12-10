@@ -180,6 +180,57 @@ local function _classID(itemID)
     return (select(6, GetItemInfoInstant(itemID)))
 end
 
+-- Stable selection keys (bmid). daysLeft counts down between refreshes, so a key built
+-- from it drifts and the legacy UI loses its selection. Instead each attachment gets a
+-- key that is carried over to the next build when the same signature shows up with
+-- (nearly) the same expiry time. Keys whose mail is gone are dropped, with their mark.
+local _bmidRecs, _bmidSeq = {}, 0 -- sig -> list of { bmid, expiry }
+local BMID_EXPIRY_SLACK = 60 -- seconds
+
+local function _expiryOf(daysLeft, now)
+    if type(daysLeft) ~= "number" or issecretvalue(daysLeft) then return nil end
+    return now + daysLeft * 86400
+end
+
+local function _claimBmid(sig, expiry, claimed)
+    sig = sig or "?"
+    local recs = _bmidRecs[sig]
+    if not recs then
+        recs = {}
+        _bmidRecs[sig] = recs
+    end
+    local best, bestDiff
+    for _, rec in ipairs(recs) do
+        if not claimed[rec] then
+            local diff = (rec.expiry and expiry) and math.abs(rec.expiry - expiry) or 0
+            if diff <= BMID_EXPIRY_SLACK and (not bestDiff or diff < bestDiff) then
+                best, bestDiff = rec, diff
+            end
+        end
+    end
+    if not best then
+        _bmidSeq = _bmidSeq + 1
+        best = { bmid = "bm" .. _bmidSeq }
+        recs[#recs + 1] = best
+    end
+    best.expiry = expiry
+    claimed[best] = true
+    return best.bmid
+end
+
+-- Drop keys (and their marks) for mail no longer in the inbox.
+local function _pruneBmids(claimed)
+    for sig, recs in pairs(_bmidRecs) do
+        for n = #recs, 1, -1 do
+            if not claimed[recs[n]] then
+                ns.markTable[recs[n].bmid] = nil
+                table.remove(recs, n)
+            end
+        end
+        if #recs == 0 then _bmidRecs[sig] = nil end
+    end
+end
+
 local function inboxCacheBuild()
     local start = GetTime()
     -- Entries are not recycled: the modern UI and queued actions may still hold
@@ -188,9 +239,11 @@ local function inboxCacheBuild()
     S.inboxCash, S.numInboxItems, S.numExpiredMails = 0, 0, 0
     local shown, total = GetInboxNumItems()
     S.numMailsShown, S.numMailsTotal = shown or 0, total or shown or 0
+    local now, claimed = time(), {}
     for i = 1, GetInboxNumItems() do
         local _, _, sender, subject, money, cod, daysLeft, numItems, _, wasReturned, _, canReply, isGM = GetInboxHeaderInfo(i)
         local mailSig = mailSignature(i)
+        local expiry = _expiryOf(daysLeft, now)
         if numItems and cod == 0 and isAuctionReturn(subject) then
             S.numExpiredMails = S.numExpiredMails + 1
         end
@@ -199,15 +252,17 @@ local function inboxCacheBuild()
             canReturnMail = false
         end
         if money > 0 then
+            local sig = itemSignature(i, 0)
+            local bmid = _claimBmid(sig, expiry, claimed)
             local _, itemName = GetInboxInvoiceInfo(i)
             local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
             if _matchesFilter(title, subject, sender) then
                 -- Contributed by Scott Centoni
                 table.insert(inboxCache, newHash(
-                        'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', canReturnMail, 'cod', cod,
+                        'index', i, 'sender', sender, 'bmid', bmid, 'returnable', canReturnMail, 'cod', cod,
                         'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01",
                         'subject', subject, 'isInvoice', itemName and true or nil, 'wasReturned', wasReturned and true or nil,
-                        'sig', itemSignature(i, 0), 'mailSig', mailSig
+                        'sig', sig, 'mailSig', mailSig
                 ))
                 if not issecretvalue(money) then S.inboxCash = S.inboxCash + money end
             end
@@ -219,19 +274,22 @@ local function inboxCacheBuild()
             end
             for j=1, ATTACHMENTS_MAX_RECEIVE do
                 local itemName, itemID, itemTexture, itemCount = GetInboxItem(i, j)
+                local sig = itemName and itemSignature(i, j)
+                local bmid = itemName and _claimBmid(sig, expiry, claimed)
                 if itemName and _matchesFilter(itemName, subject, sender) then
                     table.insert(inboxCache, newHash(
-                            'index', i, 'attachment', j, 'sender', sender, 'bmid', daysLeft..subject..j, 'returnable', canReturnItem, 'cod', cod,
+                            'index', i, 'attachment', j, 'sender', sender, 'bmid', bmid, 'returnable', canReturnItem, 'cod', cod,
                             'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture,
                             'subject', subject, 'itemID', itemID, 'maxStack', _maxStack(itemID), 'classID', _classID(itemID),
                             'wasReturned', wasReturned and true or nil,
-                            'sig', itemSignature(i, j), 'mailSig', mailSig
+                            'sig', sig, 'mailSig', mailSig
                     ))
                     S.numInboxItems = S.numInboxItems + 1
                 end
             end
         end
     end
+    if (shown or 0) > 0 then _pruneBmids(claimed) end
     wipe(_sortNameCache)
     for _, entry in ipairs(inboxCache) do
         local link = entry.itemLink
