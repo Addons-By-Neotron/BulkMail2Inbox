@@ -190,6 +190,7 @@ local function inboxCacheBuild()
     S.numMailsShown, S.numMailsTotal = shown or 0, total or shown or 0
     for i = 1, GetInboxNumItems() do
         local _, _, sender, subject, money, cod, daysLeft, numItems, _, wasReturned, _, canReply, isGM = GetInboxHeaderInfo(i)
+        local bmid_daysLeft = math.floor(daysLeft * 24 + 0.5) / 24 -- round to nearest hour, so bmid doesn't change every inbox refresh
         local mailSig = mailSignature(i)
         if numItems and cod == 0 and isAuctionReturn(subject) then
             S.numExpiredMails = S.numExpiredMails + 1
@@ -204,7 +205,7 @@ local function inboxCacheBuild()
             if _matchesFilter(title, subject, sender) then
                 -- Contributed by Scott Centoni
                 table.insert(inboxCache, newHash(
-                        'index', i, 'sender', sender, 'bmid', daysLeft..subject..0, 'returnable', canReturnMail, 'cod', cod,
+                        'index', i, 'sender', sender, 'bmid', bmid_daysLeft..subject..0, 'returnable', canReturnMail, 'cod', cod,
                         'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01",
                         'subject', subject, 'isInvoice', itemName and true or nil, 'wasReturned', wasReturned and true or nil,
                         'sig', itemSignature(i, 0), 'mailSig', mailSig
@@ -221,7 +222,7 @@ local function inboxCacheBuild()
                 local itemName, itemID, itemTexture, itemCount = GetInboxItem(i, j)
                 if itemName and _matchesFilter(itemName, subject, sender) then
                     table.insert(inboxCache, newHash(
-                            'index', i, 'attachment', j, 'sender', sender, 'bmid', daysLeft..subject..j, 'returnable', canReturnItem, 'cod', cod,
+                            'index', i, 'attachment', j, 'sender', sender, 'bmid', bmid_daysLeft..subject..j, 'returnable', canReturnItem, 'cod', cod,
                             'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture,
                             'subject', subject, 'itemID', itemID, 'maxStack', _maxStack(itemID), 'classID', _classID(itemID),
                             'wasReturned', wasReturned and true or nil,
