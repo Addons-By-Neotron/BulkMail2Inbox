@@ -479,11 +479,7 @@ local function rowOnClick(row, button)
         local e = data.entry
         if IsModifierKeyDown() then
             -- same shift/ctrl/alt actions as the Blizzard inbox (options apply)
-            if e.attachment then
-                mod:InboxFrame_OnClick(nil, e.index, e.attachment)
-            elseif e.money then
-                mod:InboxFrame_OnClick(nil, e.index, e.money)
-            end
+            ns.entryModifierClick(e, takeEntries)
             return
         end
         setSelected(e, not checked[e])
@@ -1137,6 +1133,14 @@ end
 ns.updateSpinner = function()
     legacySpinner()
     if frame and frame:IsShown() then updateFooter() end
+end
+
+-- A take run reports every action the server confirmed: take it off the list
+-- right away. No inbox scan, so this is cheap enough to do per action; the
+-- periodic full refresh corrects any drift.
+ns.onActionDone = function(a)
+    if not (useModern() and frame and frame:IsShown() and mod.inboxGUI == frame) then return end
+    if ns.cacheRemove(a) then refreshList() end
 end
 
 -- Switch between "legacy" and "modern", keeping the window open if it was.

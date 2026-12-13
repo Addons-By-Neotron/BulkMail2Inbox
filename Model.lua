@@ -11,34 +11,6 @@ local GetItemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
 local sortFields = { 'itemLink', 'qty', 'returnable', 'sender', 'daysLeft', 'index' }
 
 --[[----------------------------------------------------------------------------
-Table Handling
-------------------------------------------------------------------------------]]
-local newHash, del
-do
-    local list = setmetatable({}, {__mode='k'})
-    function newHash(...)
-        local t = next(list)
-        if t then
-            list[t] = nil
-        else
-            t = {}
-        end
-        for i = 1, select('#', ...), 2 do
-            t[select(i, ...)] = select(i+1, ...)
-        end
-        return t
-    end
-
-    function del(t)
-        for k in pairs(t) do
-            t[k] = nil
-        end
-        list[t] = true
-        return nil
-    end
-end
-
---[[----------------------------------------------------------------------------
 Local Processing
 ------------------------------------------------------------------------------]]
 -- Build a table with info about all items and money in the Inbox
@@ -70,14 +42,6 @@ local function _sortInboxFunc(itemA,itemB)
     return (itemA.attachment or 0) < (itemB.attachment or 0)
 end
 
--- These are the patterns that indicate that the item was received from the AH
--- In that case the items are not returnable
-local AHReceivedPatterns = {
-    (gsub(AUCTION_REMOVED_MAIL_SUBJECT, "%%s", ".*")),
-    (gsub(AUCTION_EXPIRED_MAIL_SUBJECT, "%%s", ".*")),
-    (gsub(AUCTION_WON_MAIL_SUBJECT, "%%s", ".*"))
-}
-
 -- Expired and cancelled auctions: unsold items the AH sends back. Built from
 -- Blizzard's localized subject strings, so it works in every locale.
 local function _subjectPattern(fmtStr)
@@ -94,6 +58,13 @@ for _, fmtStr in ipairs({ AUCTION_EXPIRED_MAIL_SUBJECT, AUCTION_REMOVED_MAIL_SUB
     if p then AHReturnPatterns[#AHReturnPatterns + 1] = p end
 end
 
+-- Mail received from the AH (expired, cancelled, won): its items are not returnable.
+local AHReceivedPatterns = {}
+for _, fmtStr in ipairs({ AUCTION_REMOVED_MAIL_SUBJECT, AUCTION_EXPIRED_MAIL_SUBJECT, AUCTION_WON_MAIL_SUBJECT }) do
+    local p = _subjectPattern(fmtStr)
+    if p then AHReceivedPatterns[#AHReceivedPatterns + 1] = p end
+end
+
 local function isAuctionReturn(subject)
     if type(subject) ~= "string" or issecretvalue(subject) then return false end
     for _, pattern in ipairs(AHReturnPatterns) do
@@ -103,7 +74,7 @@ local function isAuctionReturn(subject)
 end
 
 local function _isAHSentMail(subject)
-    if subject then
+    if type(subject) == "string" and not issecretvalue(subject) then
         for key,pattern in ipairs(AHReceivedPatterns) do
             if subject:find(pattern) ~= nil then
                 return true
@@ -143,31 +114,44 @@ local function _sigValue(v)
     return tostring(v)
 end
 
+-- The signature builders take values already read from the inbox, so the
+-- cache build reads every attachment only once.
+local function _attachPart(linkOrName, count)
+    return linkOrName .. "x" .. _sigValue(count)
+end
+
+local function _mailSigOf(sender, subject, money, cod, parts)
+    return table.concat({ _sigValue(sender), _sigValue(subject), _sigValue(money), _sigValue(cod), table.concat(parts, ",") }, "|")
+end
+
+local function _moneySigOf(sender, subject, money)
+    return table.concat({ _sigValue(sender), _sigValue(subject), "money", _sigValue(money) }, "|")
+end
+
+local function _itemSigOf(sender, subject, linkOrName, count)
+    return table.concat({ _sigValue(sender), _sigValue(subject), linkOrName, _sigValue(count) }, "|")
+end
+
 local _attachParts = {}
 -- Signature of a whole mail: header fields plus every attachment (link x count).
 local function mailSignature(index)
     local _, _, sender, subject, money, cod = GetInboxHeaderInfo(index)
-    wipe(_attachParts)
     for j = 1, ATTACHMENTS_MAX_RECEIVE do
         local name, _, _, count = GetInboxItem(index, j)
-        if name then
-            _attachParts[#_attachParts + 1] = (GetInboxItemLink(index, j) or name) .. "x" .. _sigValue(count)
-        else
-            _attachParts[#_attachParts + 1] = ""
-        end
+        _attachParts[j] = name and _attachPart(GetInboxItemLink(index, j) or name, count) or ""
     end
-    return table.concat({ _sigValue(sender), _sigValue(subject), _sigValue(money), _sigValue(cod), table.concat(_attachParts, ",") }, "|")
+    return _mailSigOf(sender, subject, money, cod, _attachParts)
 end
 
 -- Signature of a single attachment (attachment 0 = the mail's money).
 local function itemSignature(index, attachment)
     local _, _, sender, subject, money = GetInboxHeaderInfo(index)
     if not attachment or attachment == 0 then
-        return table.concat({ _sigValue(sender), _sigValue(subject), "money", _sigValue(money) }, "|")
+        return _moneySigOf(sender, subject, money)
     end
     local name, _, _, count = GetInboxItem(index, attachment)
     if not name then return nil end
-    return table.concat({ _sigValue(sender), _sigValue(subject), GetInboxItemLink(index, attachment) or name, _sigValue(count) }, "|")
+    return _itemSigOf(sender, subject, GetInboxItemLink(index, attachment) or name, count)
 end
 
 local function _maxStack(itemID)
@@ -231,8 +215,9 @@ local function _pruneBmids(claimed)
     end
 end
 
+local _aName, _aID, _aTexture, _aCount, _aLink = {}, {}, {}, {}, {}
+
 local function inboxCacheBuild()
-    local start = GetTime()
     -- Entries are not recycled: the modern UI and queued actions may still hold
     -- references to the previous ones (they resolve by signature).
     wipe(inboxCache)
@@ -242,49 +227,53 @@ local function inboxCacheBuild()
     local now, claimed = time(), {}
     for i = 1, GetInboxNumItems() do
         local _, _, sender, subject, money, cod, daysLeft, numItems, _, wasReturned, _, canReply, isGM = GetInboxHeaderInfo(i)
-        local mailSig = mailSignature(i)
+        -- read the attachments once; the signatures are built from these values
+        for j = 1, ATTACHMENTS_MAX_RECEIVE do
+            local name, itemID, texture, count = GetInboxItem(i, j)
+            local link = name and GetInboxItemLink(i, j) or nil
+            _aName[j], _aID[j], _aTexture[j], _aCount[j], _aLink[j] = name, itemID, texture, count, link
+            _attachParts[j] = name and _attachPart(link or name, count) or ""
+        end
+        local mailSig = _mailSigOf(sender, subject, money, cod, _attachParts)
         local expiry = _expiryOf(daysLeft, now)
         if numItems and cod == 0 and isAuctionReturn(subject) then
             S.numExpiredMails = S.numExpiredMails + 1
         end
-        local canReturnMail = not wasReturned
-        if isGM or not canReply or _isAHSentMail(subject) then
-            canReturnMail = false
-        end
+        local returnable = not (wasReturned or isGM or not canReply or _isAHSentMail(subject))
+        wasReturned = wasReturned and true or nil
         if money > 0 then
-            local sig = itemSignature(i, 0)
+            local sig = _moneySigOf(sender, subject, money)
             local bmid = _claimBmid(sig, expiry, claimed)
             local _, itemName = GetInboxInvoiceInfo(i)
             local title = itemName and ITEM_SOLD_COLON..' '..itemName or L["Cash"]
             if _matchesFilter(title, subject, sender) then
                 -- Contributed by Scott Centoni
-                table.insert(inboxCache, newHash(
-                        'index', i, 'sender', sender, 'bmid', bmid, 'returnable', canReturnMail, 'cod', cod,
-                        'daysLeft', daysLeft, 'itemLink', title, 'money', money, 'texture', "Interface\\Icons\\INV_Misc_Coin_01",
-                        'subject', subject, 'isInvoice', itemName and true or nil, 'wasReturned', wasReturned and true or nil,
-                        'sig', sig, 'mailSig', mailSig
-                ))
+                inboxCache[#inboxCache + 1] = {
+                    index = i, sender = sender, bmid = bmid, returnable = returnable, cod = cod,
+                    daysLeft = daysLeft, itemLink = title, money = money, texture = "Interface\\Icons\\INV_Misc_Coin_01",
+                    subject = subject, isInvoice = itemName and true or nil, wasReturned = wasReturned,
+                    sig = sig, mailSig = mailSig,
+                }
                 if not issecretvalue(money) then S.inboxCash = S.inboxCash + money end
             end
         end
         if numItems then
-            local canReturnItem = not wasReturned
-            if isGM or not canReply or _isAHSentMail(subject) then
-                canReturnItem = false
-            end
-            for j=1, ATTACHMENTS_MAX_RECEIVE do
-                local itemName, itemID, itemTexture, itemCount = GetInboxItem(i, j)
-                local sig = itemName and itemSignature(i, j)
-                local bmid = itemName and _claimBmid(sig, expiry, claimed)
-                if itemName and _matchesFilter(itemName, subject, sender) then
-                    table.insert(inboxCache, newHash(
-                            'index', i, 'attachment', j, 'sender', sender, 'bmid', bmid, 'returnable', canReturnItem, 'cod', cod,
-                            'daysLeft', daysLeft, 'itemLink', GetInboxItemLink(i,j), 'qty', itemCount, 'texture', itemTexture,
-                            'subject', subject, 'itemID', itemID, 'maxStack', _maxStack(itemID), 'classID', _classID(itemID),
-                            'wasReturned', wasReturned and true or nil,
-                            'sig', sig, 'mailSig', mailSig
-                    ))
-                    S.numInboxItems = S.numInboxItems + 1
+            for j = 1, ATTACHMENTS_MAX_RECEIVE do
+                local itemName = _aName[j]
+                if itemName then
+                    local itemID, link, count = _aID[j], _aLink[j], _aCount[j]
+                    local sig = _itemSigOf(sender, subject, link or itemName, count)
+                    local bmid = _claimBmid(sig, expiry, claimed)
+                    if _matchesFilter(itemName, subject, sender) then
+                        inboxCache[#inboxCache + 1] = {
+                            index = i, attachment = j, sender = sender, bmid = bmid, returnable = returnable, cod = cod,
+                            daysLeft = daysLeft, itemLink = link, qty = count, texture = _aTexture[j],
+                            subject = subject, itemID = itemID, maxStack = _maxStack(itemID), classID = _classID(itemID),
+                            wasReturned = wasReturned,
+                            sig = sig, mailSig = mailSig,
+                        }
+                        S.numInboxItems = S.numInboxItems + 1
+                    end
                 end
             end
         end
@@ -496,6 +485,8 @@ end
 -- whole = true matches on the mail signature (return/delete/loot mail); in that
 -- case an ambiguous signature (more than one mail) resolves to nil, unless
 -- anyMatch is set (identical mails are interchangeable, e.g. empty ones).
+local _NEAR = { 1, -1, 2 }
+
 local function resolve(index, attachment, sig, whole, anyMatch)
     if not sig then return nil end
     local num = GetInboxNumItems()
@@ -516,6 +507,16 @@ local function resolve(index, attachment, sig, whole, anyMatch)
     if index and index <= num and itemSignature(index, attachment) == sig then
         return index, attachment
     end
+    -- A few mails arriving shifts everything by that much: look next to the
+    -- stored position before scanning the whole inbox.
+    if index then
+        for _, d in ipairs(_NEAR) do
+            local k = index + d
+            if k >= 1 and k <= num and itemSignature(k, attachment) == sig then
+                return k, attachment
+            end
+        end
+    end
     -- Identical attachments are interchangeable: take the highest index first so
     -- auto-deleted empty mails only shift mails that were already handled.
     for i = num, 1, -1 do
@@ -529,7 +530,62 @@ local function resolve(index, attachment, sig, whole, anyMatch)
     end
 end
 
+-- Drop what a finished action took from the cache, without reading the inbox
+-- again, so the window can follow a take run action by action. Identical
+-- entries are interchangeable; the one at the action's stored position is
+-- preferred. The next full build puts right whatever this guessed wrong.
+-- Returns true if the cache changed.
+local function cacheRemove(a)
+    local sig = a.sig
+    if not sig then return false end
+    if a.op == "item" or a.op == "money" then
+        local found
+        for n, e in ipairs(inboxCache) do
+            if e.sig == sig then
+                if e.index == a.index and (e.attachment or 0) == (a.attachment or 0) then
+                    found = n
+                    break
+                end
+                found = found or n
+            end
+        end
+        if not found then return false end
+        local e = table.remove(inboxCache, found)
+        if e.money then
+            if not issecretvalue(e.money) then S.inboxCash = math.max(0, S.inboxCash - e.money) end
+        else
+            S.numInboxItems = math.max(0, S.numInboxItems - 1)
+        end
+        return true
+    end
+    -- whole mail (loot, return, delete): every entry of one mail
+    local index
+    for _, e in ipairs(inboxCache) do
+        if e.mailSig == sig then
+            if e.index == a.index then
+                index = e.index
+                break
+            end
+            index = index or e.index
+        end
+    end
+    if not index then return false end
+    for n = #inboxCache, 1, -1 do
+        local e = inboxCache[n]
+        if e.index == index and e.mailSig == sig then
+            table.remove(inboxCache, n)
+            if e.money then
+                if not issecretvalue(e.money) then S.inboxCash = math.max(0, S.inboxCash - e.money) end
+            else
+                S.numInboxItems = math.max(0, S.numInboxItems - 1)
+            end
+        end
+    end
+    return true
+end
+
 ns.inboxCacheBuild = inboxCacheBuild
+ns.cacheRemove = cacheRemove
 ns.matchesFilter = _matchesFilter
 ns.isAuctionReturn = isAuctionReturn
 ns.buildGroups = buildGroups

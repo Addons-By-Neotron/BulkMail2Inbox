@@ -4,7 +4,6 @@ local L = mod.L
 local S = ns.state
 local inboxCache = ns.inboxCache
 local markTable = ns.markTable
-local inboxCacheBuild = ns.inboxCacheBuild
 local _matchesFilter = ns.matchesFilter
 
 local fmt = string.format
@@ -94,6 +93,9 @@ local stoppedForReserve
 -- dropped again once the bags have caught up (BAG_UPDATE_DELAYED with no mail
 -- command in flight), so a wrong guess can't stop a run early.
 local expectedFree, expectedReagentFree
+-- Amount per item already sent to partial stacks this run and maybe not in
+-- the bags yet, so two takes don't both count on the same room in a stack.
+local pendingStack = {}
 
 local function effectiveFreeSlots()
     local free = freeBagSlots()
@@ -113,15 +115,21 @@ end
 
 -- Where a take of count x itemID ends up: "stack" (merges into a partial
 -- stack), "reagent" (new slot in the reagent bag) or "bag" (new general slot).
-local function slotNeeded(itemID, count)
-    if stackFitsInBags(itemID, count) then return "stack" end
+-- extra: amounts (itemID -> count) to add on top, for attachments of one mail.
+local function slotNeeded(itemID, count, extra)
+    if itemID and count then
+        local pending = (pendingStack[itemID] or 0) + (extra and extra[itemID] or 0)
+        if stackFitsInBags(itemID, count + pending) then return "stack" end
+    end
     if isCraftingReagent(itemID) and effectiveReagentFreeSlots() > 0 then return "reagent" end
     return "bag"
 end
 
 -- Book the slot a take uses against the expected free counts.
-local function useSlot(where, free)
-    if where == "bag" then
+local function useSlot(where, free, itemID, count)
+    if where == "stack" then
+        pendingStack[itemID] = (pendingStack[itemID] or 0) + count
+    elseif where == "bag" then
         expectedFree = free - 1
     elseif where == "reagent" then
         expectedReagentFree = effectiveReagentFreeSlots() - 1
@@ -135,6 +143,7 @@ function mod:BAG_UPDATE_DELAYED()
     end
     expectedFree = nil
     expectedReagentFree = nil
+    wipe(pendingStack)
 end
 
 --[[----------------------------------------------------------------------------
@@ -167,18 +176,28 @@ local MAX_ROUNDS = 10
 local cmd = {}
 
 local function _clearCommand()
-    cmd.action, cmd.done, cmd.failed = nil, nil, nil
+    wipe(cmd)
 end
+
+-- Per run: items the server refused to deliver (MAIL_FAILED names the item,
+-- e.g. a unique item already carried) and actions given up on after the
+-- retries. Both are skipped for the rest of the run, so a rescan doesn't try
+-- them again every round.
+local failedItems, gaveUp = {}, {}
 
 local queue = {}
 local qpos = 1
 local runMode, round, roundProgress
-local prevSubject = ''
+local runSerial = 0 -- changes with every run, see takeEntries
 
-local function _isSalePending(subject)
-    return subject and string.find(subject, "Sale Pending") ~= nil
+-- Auction sold, gold not paid out yet. The invoice type works in every
+-- locale; the subject check is kept for clients that don't report it.
+local function _isSalePending(index, subject)
+    if GetInboxInvoiceInfo(index) == "seller_temp_invoice" then return true end
+    return type(subject) == "string" and string.find(subject, "Sale Pending", 1, true) ~= nil
 end
 
+-- English clients only: there is no locale independent way to tell.
 local function _isPostmaster(sender)
     return sender == "The Postmaster" or sender == "Thaumaturge Vashreen"
 end
@@ -222,14 +241,13 @@ local function scanInbox(cash, expired)
     local filtered = S.filterText and S.filterText ~= ""
     for i = GetInboxNumItems(), 1, -1 do
         local _, _, sender, subject, money, cod, _, hasItem = GetInboxHeaderInfo(i)
-        if subject then prevSubject = subject else subject = prevSubject end
         if expired and not ns.isAuctionReturn(subject) then
             -- not an auction return: leave it
         elseif _isPostmaster(sender) and money == 0 and not hasItem then
             local a = _newAction("delete", i)
             a.emptyOnly = true
             queue[#queue + 1] = a
-        elseif not _isSalePending(subject) then
+        elseif not _isSalePending(i, subject) then
             if hasItem and not cash and cod > 0 then
                 skippedCOD = skippedCOD + 1
             end
@@ -273,7 +291,8 @@ local function _expandLoot(i)
     end
 end
 
--- Run one action. Returns true if a mail command was sent (wait before the next).
+-- Run one action. Returns the mail index a command was sent for (wait for
+-- the answer before the next), or false if nothing was sent.
 local function _execute(a)
     local op = a.op
     local reserve = mod.db.char.reserveSlots or 0
@@ -290,7 +309,7 @@ local function _execute(a)
             return false
         end
         local _, _, _, subject, _, cod = GetInboxHeaderInfo(i)
-        if _isSalePending(subject) then
+        if _isSalePending(i, subject) then
             dbg("item %d/%d skipped: sale pending", i, j)
             return false
         end
@@ -305,6 +324,10 @@ local function _execute(a)
             dbg("item %d/%d skipped: attachment empty", i, j)
             return false
         end
+        if (itemID and failedItems[itemID]) or gaveUp[a.sig] then
+            dbg("item %d/%d skipped: failed earlier in this run", i, j)
+            return false
+        end
         -- Treat the bags as full once only the reserved slots are left.
         -- Not sticky: the estimate is re-checked for every item, so the run
         -- goes on once the bags catch up. S.invFull itself is only set by
@@ -313,7 +336,6 @@ local function _execute(a)
         local where = slotNeeded(itemID, itemCount)
         local full = S.invFull or (where == "bag" and free <= reserve)
         if not full then
-            roundProgress = true -- with full bags another round won't help
             stoppedForReserve = nil
         elseif not S.invFull then
             stoppedForReserve = reserve > 0
@@ -323,8 +345,8 @@ local function _execute(a)
             dbg("take %d/%d (stored %d/%d) %s x%s -> %s, free %d (actual %d), reserve %d",
                     i, j, a.index, a.attachment, GetInboxItemLink(i, j) or itemName, tostring(itemCount), where, free, freeBagSlots(), reserve)
             TakeInboxItem(i, j)
-            useSlot(where, free)
-            return true
+            useSlot(where, free, itemID, itemCount)
+            return i
         end
         dbg("item %d/%d skipped: bags full (free %d, actual %d, reserve %d, invFull=%s, %s)",
                 i, j, free, freeBagSlots(), reserve, tostring(S.invFull), where)
@@ -334,11 +356,10 @@ local function _execute(a)
         local i = ns.resolve(a.index, 0, a.sig)
         if not i then return false end
         local _, _, _, subject, money = GetInboxHeaderInfo(i)
-        if _isSalePending(subject) or not (money > 0) then return false end
+        if _isSalePending(i, subject) or not (money > 0) then return false end
         dbg("money %d (stored %d)", i, a.index)
         TakeInboxMoney(i)
-        roundProgress = true
-        return true
+        return i
 
     elseif op == "loot" then
         local i = ns.resolve(a.index, nil, a.sig, true)
@@ -347,23 +368,26 @@ local function _execute(a)
             return false
         end
         local _, _, _, subject, money, cod, _, hasItem = GetInboxHeaderInfo(i)
-        if _isSalePending(subject) or cod > 0 then return false end
+        if _isSalePending(i, subject) or cod > 0 or gaveUp[a.sig] then return false end
         if not hasItem then
             if money > 0 then
                 TakeInboxMoney(i)
-                roundProgress = true
-                return true
+                return i
             end
             return false
         end
         -- loot the whole mail only if every attachment fits while still
         -- leaving the reserved bag slots free
-        local bagSlots, reagentSlots = 0, 0
+        local bagSlots, reagentSlots, hasFailed = 0, 0, false
+        local lootStack = {}
         for j = 1, ATTACHMENTS_MAX_RECEIVE do
             local name, itemID, _, count = GetInboxItem(i, j)
             if name then
-                local where = slotNeeded(itemID, count)
-                if where == "bag" then
+                if itemID and failedItems[itemID] then hasFailed = true end
+                local where = slotNeeded(itemID, count, lootStack)
+                if where == "stack" then
+                    lootStack[itemID] = (lootStack[itemID] or 0) + count
+                elseif where == "bag" then
                     bagSlots = bagSlots + 1
                 elseif where == "reagent" then
                     reagentSlots = reagentSlots + 1
@@ -371,7 +395,8 @@ local function _execute(a)
             end
         end
         local freeAfterLoot = effectiveFreeSlots() - bagSlots
-        if S.invFull or freeAfterLoot < reserve or reagentSlots > effectiveReagentFreeSlots() then
+        -- also split up when it holds an item that failed: the rest is taken one by one
+        if hasFailed or S.invFull or freeAfterLoot < reserve or reagentSlots > effectiveReagentFreeSlots() then
             dbg("loot mail %d split up: needs %d bag/%d reagent slot(s), free %d", i, bagSlots, reagentSlots, effectiveFreeSlots())
             _expandLoot(i)
             return false
@@ -380,12 +405,14 @@ local function _execute(a)
         AutoLootMailItem(i)
         if bagSlots > 0 then expectedFree = freeAfterLoot end
         if reagentSlots > 0 then expectedReagentFree = effectiveReagentFreeSlots() - reagentSlots end
-        if money > 0 then
-            TakeInboxMoney(i)
+        for id, n in pairs(lootStack) do
+            pendingStack[id] = (pendingStack[id] or 0) + n
         end
-        roundProgress = true
+        -- No TakeInboxMoney here: AutoLootMailItem takes the money too, and a
+        -- second command on top of it is rejected by the server. Money that
+        -- is still there is picked up by the next round's scan.
         stoppedForReserve = nil
-        return true
+        return i
 
     elseif op == "delete" or op == "return" then
         local i = ns.resolve(a.index, nil, a.sig, true, a.emptyOnly)
@@ -402,7 +429,7 @@ local function _execute(a)
             if wasReturned or not canReply then return false end
             ReturnInboxItem(i)
         end
-        return true
+        return i
     end
     return false
 end
@@ -412,6 +439,7 @@ local function _start(mode)
     dbg("start %s run: %d action(s), %d/%d mails shown, free %d, reserve %d",
             mode, #queue, shown, total or shown, freeBagSlots(), mod.db.char.reserveSlots or 0)
     runMode = mode
+    runSerial = runSerial + 1
     round = 1
     roundProgress = false
     qpos = 1
@@ -431,8 +459,13 @@ local function _resetRun()
     stoppedForReserve = nil
     expectedFree = nil
     expectedReagentFree = nil
+    wipe(pendingStack)
+    wipe(failedItems)
+    wipe(gaveUp)
     _clearCommand()
 end
+
+local _finish
 
 local function _nextRound()
     if mod.timers then mod.timers['BMI_takeAll'] = nil end
@@ -440,19 +473,26 @@ local function _nextRound()
     round = round + 1
     roundProgress = false
     dbg("round %d", round)
-    -- keep explicit actions added while the rescan was pending
-    local keep = {}
-    for i = qpos, #queue do keep[#keep + 1] = queue[i] end
-    inboxCacheBuild()
-    scanInbox(runMode == "cash", runMode == "expired")
-    if #keep > 0 then
-        for _, a in ipairs(keep) do queue[#queue + 1] = a end
-        table.sort(queue, _byMailOrder)
+    -- an error must end the run, not leave it flagged as running with no timer
+    local ok, err = pcall(function()
+        -- keep explicit actions added while the rescan was pending
+        local keep = {}
+        for i = qpos, #queue do keep[#keep + 1] = queue[i] end
+        scanInbox(runMode == "cash", runMode == "expired")
+        if #keep > 0 then
+            for _, a in ipairs(keep) do queue[#queue + 1] = a end
+            table.sort(queue, _byMailOrder)
+        end
+    end)
+    if not ok then
+        dbg("run aborted by error: %s", tostring(err))
+        _finish()
+        return geterrorhandler()(err)
     end
     mod:TakeNextItemFromMailbox()
 end
 
-local function _finish()
+function _finish()
     _clearCommand()
     if runMode == "all" and skippedCOD > 0 then
         mod:Print(fmt(L["Skipped %d cash on delivery mail(s). Select them and use Take Selected to pay."], skippedCOD))
@@ -477,11 +517,10 @@ end
 -- action queued into it.
 local function _runAlive()
     if not S.takeAllInProgress then return false end
+    -- handles are dropped when a timer fires (SmartScheduleTimer), so a
+    -- handle means a pending timer, also one that is due this frame
     local timers = mod.timers or {}
-    for _, name in ipairs({ 'BMI_TakeNextItem', 'BMI_takeAll' }) do
-        if timers[name] and mod:TimeLeft(timers[name]) > 0 then return true end
-    end
-    return false
+    return (timers['BMI_TakeNextItem'] or timers['BMI_takeAll']) ~= nil
 end
 
 local function _enqueue(actions)
@@ -511,20 +550,33 @@ end
 
 -- Take explicit entries (inbox cache entries, money or item).
 -- payCOD: the player confirmed paying the COD of these entries.
+-- A row is queued once per run: its entry is marked with the run it was
+-- queued in (a refresh builds new entries), so a second click on a row that
+-- is still shown doesn't go on to take an identical item from another mail.
+local function _queuedThisRun(e, field)
+    return S.takeAllInProgress and e[field] == runSerial
+end
+
 local function takeEntries(entries, payCOD)
-    local actions = {}
+    local actions, used = {}, {}
     for _, e in ipairs(entries) do
-        if e.money then
+        if _queuedThisRun(e, "queuedRun") then
+            -- already queued
+        elseif e.money then
             actions[#actions + 1] = _newAction("money", e.index, 0, e.sig)
+            used[#used + 1] = e
         elseif e.attachment then
             local a = _newAction("item", e.index, e.attachment, e.sig)
             if payCOD and e.cod and not issecretvalue(e.cod) and e.cod > 0 then
                 a.codLimit = e.cod
             end
             actions[#actions + 1] = a
+            used[#used + 1] = e
         end
     end
     _enqueue(actions)
+    -- marked after _enqueue, which may have started a new run
+    for _, e in ipairs(used) do e.queuedRun = runSerial end
 end
 
 -- Legacy entry point: take everything (filtered), only cash, or the selection.
@@ -540,7 +592,6 @@ local function takeAll(cash, mark)
         return takeEntries(entries)
     end
     _resetRun()
-    inboxCacheBuild()
     scanInbox(cash)
     _start(cash and "cash" or "all")
 end
@@ -548,7 +599,6 @@ end
 -- Take everything from expired / cancelled auction mail.
 local function takeExpired()
     _resetRun()
-    inboxCacheBuild()
     scanInbox(false, true)
     _start("expired")
 end
@@ -556,28 +606,50 @@ ns.takeExpired = takeExpired
 
 -- Queue whole-mail actions ("return" / "delete") for the given cache entries.
 local function mailAction(op, entries)
-    local actions, seen = {}, {}
+    local actions, seen, used = {}, {}, {}
     for _, e in ipairs(entries) do
-        if not seen[e.index] then
+        if not seen[e.index] and not _queuedThisRun(e, "queuedMailRun") then
             seen[e.index] = true
             actions[#actions + 1] = _newAction(op, e.index, nil, e.mailSig)
+            used[#used + 1] = e
         end
     end
     _enqueue(actions)
+    for _, e in ipairs(used) do e.queuedMailRun = runSerial end
+end
+
+-- Shift/ctrl/alt click on a row of our own windows: the same actions as on the
+-- Blizzard inbox (options apply), but through the queue, so the target is
+-- found by signature. The row's mail index can be stale by the time of the
+-- click. takeFunc: how to take the entry (default: takeEntries, which leaves
+-- COD mail alone).
+local function entryModifierClick(e, takeFunc)
+    local char = mod.db.char
+    if char.shiftTake and IsShiftKeyDown() then
+        (takeFunc or takeEntries)({ e })
+    elseif char.ctrlRet and IsControlKeyDown() and not e.wasReturned then
+        mailAction("return", { e })
+    elseif char.altDel and IsAltKeyDown() and e.wasReturned then
+        mailAction("delete", { e })
+    end
 end
 
 ns.takeAll = takeAll
 ns.takeEntries = takeEntries
 ns.mailAction = mailAction
+ns.entryModifierClick = entryModifierClick
 
 local POLL_INTERVAL = 0.05   -- 50ms between polls
 local POLL_TIMEOUT = 2.0     -- go on if the server never answers
+local PENDING_TIMEOUT = 15.0 -- but never on top of a command the client still waits for
 local RETRY_DELAY = 0.5      -- back off after the server rejected a command
 local MAX_RETRIES = 3
 
 local pollStartTime = 0
 
 -- Mail events from Core. A failure marks the last command for a retry.
+-- An inbox update only answers the command if its mail changed (or the mail
+-- count did): updates also come in for new mail and inbox checks.
 function ns.onMailEvent(event, msg)
     if not S.takeAllInProgress or not cmd.action then return end
     if event == "MAIL_FAILED" or (event == "UI_ERROR_MESSAGE" and msg == ERR_MAIL_DATABASE_ERROR) then
@@ -585,34 +657,66 @@ function ns.onMailEvent(event, msg)
             cmd.failed = true
             dbg("%s failed (%s)", cmd.action.op, event == "MAIL_FAILED" and event or tostring(msg))
         end
-    elseif event ~= "UI_ERROR_MESSAGE" then
+        -- MAIL_FAILED carries the item the server couldn't deliver
+        if event == "MAIL_FAILED" and type(msg) == "number" then
+            cmd.failedItem = msg
+        end
+    elseif event == "UI_ERROR_MESSAGE" then
+        -- full bags are an answer too: nothing to wait for or to retry
+        if msg == ERR_INV_FULL then cmd.full = true end
+    elseif event == "MAIL_INBOX_UPDATE" then
+        if GetInboxNumItems() ~= cmd.num or ns.mailSignature(cmd.index) ~= cmd.sig then
+            cmd.done = true
+        end
+    else
         cmd.done = true
     end
 end
 
 function mod:PollAndTakeNext()
-    if not S.takeAllInProgress then return end
+    -- cancelled: let the next step clean up
+    if not S.takeAllInProgress then return self:TakeNextItemFromMailbox() end
     local pending = hasCommandPending and C_Mail.IsCommandPending()
-    local answered = not cmd.action or cmd.done or cmd.failed
+    local answered = not cmd.action or cmd.done or cmd.failed or cmd.full
     if pending or not answered then
-        if (GetTime() - pollStartTime) < POLL_TIMEOUT then
+        local waited = GetTime() - pollStartTime
+        if waited < (pending and PENDING_TIMEOUT or POLL_TIMEOUT) then
             self:SmartScheduleTimer('BMI_TakeNextItem', true, "PollAndTakeNext", POLL_INTERVAL)
             return
         end
-        dbg("no answer from the mail server after %.1fs (pending=%s), going on", POLL_TIMEOUT, tostring(pending))
+        dbg("no answer from the mail server after %.1fs (pending=%s), going on", waited, tostring(pending))
     end
-    local a = cmd.action
-    if a and cmd.failed then
-        _clearCommand()
-        a.retries = (a.retries or 0) + 1
-        if a.retries <= MAX_RETRIES then
-            dbg("retry %d of %s %s/%s", a.retries, a.op, tostring(a.index), tostring(a.attachment))
-            table.insert(queue, qpos, a)
-            return self:SmartScheduleTimer('BMI_TakeNextItem', true, "TakeNextItemFromMailbox", RETRY_DELAY)
-        end
-        dbg("giving up on %s %s/%s", a.op, tostring(a.index), tostring(a.attachment))
-    end
+    local a, done, failed, full, failedItem = cmd.action, cmd.done, cmd.failed, cmd.full, cmd.failedItem
+    -- an item refused for lack of room may fit later (or elsewhere): only
+    -- other refusals rule it out for the rest of the run
+    local itemFailed = failedItem and not full
+    if itemFailed then failedItems[failedItem] = true end
     _clearCommand()
+    if a and full then
+        dbg("%s %s/%s: bags full", a.op, tostring(a.index), tostring(a.attachment))
+    elseif a and failed then
+        if itemFailed then
+            -- the item can't be delivered: a retry won't help. A whole-mail
+            -- loot may have taken the rest, so let the next round split up
+            -- what is left.
+            if a.op == "loot" then roundProgress = true end
+            dbg("%s %s/%s: item refused, not retried", a.op, tostring(a.index), tostring(a.attachment))
+        else
+            a.retries = (a.retries or 0) + 1
+            if a.retries <= MAX_RETRIES then
+                dbg("retry %d of %s %s/%s", a.retries, a.op, tostring(a.index), tostring(a.attachment))
+                table.insert(queue, qpos, a)
+                return self:SmartScheduleTimer('BMI_TakeNextItem', true, "TakeNextItemFromMailbox", RETRY_DELAY)
+            end
+            dbg("giving up on %s %s/%s", a.op, tostring(a.index), tostring(a.attachment))
+            if a.sig then gaveUp[a.sig] = true end
+        end
+    elseif a and done then
+        -- only a command the server answered counts as progress: another
+        -- round is pointless when nothing could be taken
+        roundProgress = true
+        if ns.onActionDone then ns.onActionDone(a) end
+    end
     self:TakeNextItemFromMailbox()
 end
 
@@ -642,14 +746,20 @@ function _takeNext(self)
         end
         wipe(queue)
         qpos = 1
+        _resetRun()
+        -- show what is left (also drops the per-run marks on the rows)
+        self:SmartScheduleTimer('BMI_RefreshInboxGUI', true, "RefreshInboxGUI", 0.5)
         return
     end
 
     while qpos <= #queue do
         local a = queue[qpos]
         qpos = qpos + 1
-        if _execute(a) then
-            cmd.action, cmd.done, cmd.failed = a, false, false
+        local index = _execute(a)
+        if index then
+            -- the mail as it is now, to tell this command's answer from other inbox updates
+            cmd.action, cmd.index = a, index
+            cmd.num, cmd.sig = GetInboxNumItems(), ns.mailSignature(index)
             self:SmartScheduleTimer('BMI_RefreshInboxGUI', false, "RefreshInboxGUI", 2.0)
             self:ScheduleNextMailAction()
             S.fetchCount = S.fetchCount + 1

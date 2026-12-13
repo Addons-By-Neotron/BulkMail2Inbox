@@ -347,12 +347,11 @@ local function inboxHasLoot()
 end
 
 function mod:MAIL_SHOW()
-    S.ibIndex = GetInboxNumItems()
     -- Allow TSM frame detection to re-scan (TSM may create its frame lazily)
     MagicUtil:ResetTSMFrameCache()
 
     if not self:IsHooked('CheckInbox') then
-        self:SecureHook('CheckInbox', 'RefreshInboxGUI')
+        self:SecureHook('CheckInbox', 'OnCheckInbox')
         self:SecureHook(GameTooltip, 'SetInboxItem')
         self:Hook('InboxFrame_OnClick', nil, true)
         self:SecureHookScript(MailFrameTab1, 'OnClick', 'ShowInboxGUI')
@@ -379,6 +378,14 @@ function mod:MAIL_SHOW()
     if not mod._mailFrameWatcher then
         mod._mailFrameWatcher = self:ScheduleRepeatingTimer("CheckMailFrameChanged", 0.2)
     end
+end
+
+-- The inbox is being asked for again (Blizzard does this after every take
+-- while more mail waits on the server). The answer comes as MAIL_INBOX_UPDATE;
+-- this only makes sure a refresh follows, without rebuilding the list per call.
+function mod:OnCheckInbox()
+    if S.takeAllInProgress then return end
+    mod:SmartScheduleTimer('BMI_RefreshInboxGUI', false, "RefreshInboxGUI", 0.5)
 end
 
 function mod:CheckMailFrameChanged()
@@ -467,12 +474,21 @@ function mod:SmartScheduleTimer(name, override, method, timeout, ...)
         mod.timers[name] = nil
     end
     if not mod.timers[name] then
-        mod.timers[name] = mod:ScheduleTimer(method, timeout, ...)
+        -- The handle is dropped when the timer fires, so mod.timers[name] is
+        -- set exactly while the timer is pending.
+        local n, args = select('#', ...), { ... }
+        mod.timers[name] = mod:ScheduleTimer(function()
+            mod.timers[name] = nil
+            if type(method) == "string" then
+                return mod[method](mod, unpack(args, 1, n))
+            end
+            return method(unpack(args, 1, n))
+        end, timeout)
     end
 end
 
-function mod:OnMailCommandEvent(event)
-    if ns.onMailEvent then ns.onMailEvent(event) end
+function mod:OnMailCommandEvent(event, ...)
+    if ns.onMailEvent then ns.onMailEvent(event, ...) end
 end
 
 function mod:MAIL_INBOX_UPDATE()

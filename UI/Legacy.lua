@@ -763,10 +763,8 @@ function mod:ShowInboxGUI()
 
                         _updateButtonStates(tooltip)
                     end
-                elseif info.index and info.attachment then
-                    mod:InboxFrame_OnClick(nil, info.index, info.attachment)
-                elseif info.index and info.money then
-                    mod:InboxFrame_OnClick(nil, info.index, info.money)
+                else
+                    ns.entryModifierClick(info)
                 end
             end, y)
             tooltip:SetLineScript(y, "OnEnter", _onEnterFunc, info)
