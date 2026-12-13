@@ -22,14 +22,14 @@ It works on Retail and the Classic flavors, and pairs with [Bulk Mail](https://g
 
 ## Two windows
 
-**Modern** (opt-in): a scrolling, resizable window that groups and combines items.
+**Modern** (default for new installs): a scrolling, resizable window that groups and combines items.
 
 * Group by item, mail or sender, or show a flat list. Sort by name, quantity, expiry or sender.
 * Identical items from many mails are combined into one row; expand it to see each stack.
 * Take, Return and Delete buttons on every row, and Take... for a specific amount.
 * Rows disappear as items are taken, so you can watch the progress.
 
-**Classic** (default): the original list with pages.
+**Classic** (stays the default if you used the addon before): the original list with pages.
 
 * Click a column header to sort by it, click again to reverse.
 * Click a row to select it, Alt-click to select all of the same item.

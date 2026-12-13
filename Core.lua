@@ -49,6 +49,12 @@ function mod:OnInitialize()
             BulkMail3InboxDB.char[charname] = data
         end
     end
+    -- New installs start with the modern window. Anyone who already has saved
+    -- settings keeps the classic default, so an update never swaps their window.
+    -- The flag is saved so the default stays modern for that install.
+    local saved = BulkMail3InboxDB
+    local modernDefault = saved == nil or (saved.global and saved.global.modernDefault) or false
+
     self.db = DB:New("BulkMail3InboxDB", {
         char = {
             altDel = false,
@@ -70,7 +76,7 @@ function mod:OnInitialize()
             sizeMode = "page",
             freePosition = false,
             savedPos = nil,
-            uiStyle = "legacy",
+            uiStyle = modernDefault and "modern" or "legacy",
             view = "item",
             sortBy = "default",
             category = "all",
@@ -83,6 +89,10 @@ function mod:OnInitialize()
             modernTipSeen = false,
         },
     }, "Default")
+    if modernDefault then
+        self.db.global.modernDefault = true
+        self.db.global.modernTipSeen = true   -- nothing to advertise
+    end
 
     S.inboxCash = 0
     S.invFull = false
